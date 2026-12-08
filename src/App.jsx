@@ -1757,6 +1757,24 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
   );
 }
 
+// Supabase chỉ trả tối đa 1000 dòng mỗi lần gọi. Không chia trang thì khi có hơn 1000 giao dịch,
+// các giao dịch CŨ NHẤT bị bỏ sót và số dư mọi tài khoản bị lệch mà không báo lỗi.
+async function fetchAllRows(table, orderCol) {
+  const PAGE = 1000;
+  let all = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from(table)
+      .select("*")
+      .order(orderCol, { ascending: false })
+      .order("id", { ascending: true }) // thứ tự cố định để các trang không trùng / sót dòng
+      .range(from, from + PAGE - 1);
+    if (error) { console.error(table, error); return { data: null, error }; } // thiếu 1 trang là số dư sai, nên không dùng dữ liệu dở dang
+    all = all.concat(data || []);
+    if (!data || data.length < PAGE) return { data: all, error: null };
+  }
+}
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -1944,7 +1962,7 @@ useEffect(() => {
 useEffect(() => {
   if (!session) return;
   Promise.all([
-    supabase.from("transactions").select("*").order("date", { ascending: false }),
+    fetchAllRows("transactions", "date"),
     supabase.from("accounts").select("*").order("created_at"),
     supabase.from("categories").select("*"),
     supabase.from("members").select("*"),
@@ -1953,6 +1971,7 @@ useEffect(() => {
     supabase.from("budgets").select("*"),
   ]).then(([tx, acc, cat, mem, ven, rec, bud]) => {
     if (tx.data) setTxs(tx.data.map(txFromDb));
+    if (tx.error) showToast("Không tải đủ giao dịch, số dư có thể sai. Hãy tải lại app.");
     if (acc.data) setAccounts(acc.data.map(accFromDb));
     if (cat.data) {
       setExpenseCats(cat.data.filter((c) => c.type === "expense").map((c) => c.name));
