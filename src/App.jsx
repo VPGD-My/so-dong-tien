@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import {
   Plus, Wallet, CreditCard, Banknote, TrendingDown, TrendingUp, Trash2,
   ArrowRight, ArrowRightLeft, ArrowDownCircle, Landmark, PiggyBank, Repeat,
@@ -562,7 +562,7 @@ function AmountInput({ value, onChange, placeholder = "0", align = "left" }) {
     setOpen(true);
     setExpr(value ? String(value) : "");
     setJustEvaluated(false);
-    const all = Array.from(document.querySelectorAll("input[data-amount-input]")).filter((el) => el.offsetParent !== null);
+    const all = Array.from(document.querySelectorAll("[data-amount-input]")).filter((el) => el.offsetParent !== null);
     setHasNext(all.indexOf(inputRef.current) > -1 && all.indexOf(inputRef.current) < all.length - 1);
   }
 
@@ -576,7 +576,7 @@ function AmountInput({ value, onChange, placeholder = "0", align = "left" }) {
   }
 
   function goNext() {
-    const all = Array.from(document.querySelectorAll("input[data-amount-input]")).filter((el) => el.offsetParent !== null);
+    const all = Array.from(document.querySelectorAll("[data-amount-input]")).filter((el) => el.offsetParent !== null);
     const next = all[all.indexOf(inputRef.current) + 1];
     commitAndClose();
     if (next) setTimeout(() => next.click(), 0);
@@ -590,7 +590,12 @@ function AmountInput({ value, onChange, placeholder = "0", align = "left" }) {
       if (!document.body.contains(e.target)) return; // nút vừa bị gỡ khỏi DOM
       if (wrapRef.current?.contains(e.target)) return;
       if (padRef.current?.contains(e.target)) return;
-      commitAndClose();
+      // iOS đôi khi lệch vùng chạm so với vị trí bàn phím đang hiện: chạm trong khung bàn phím thì không đóng
+      const padBox = padRef.current?.firstElementChild?.getBoundingClientRect();
+      if (padBox && e.clientY >= padBox.top - 8) return;
+      // Ghi số tiền NGAY (đồng bộ) trước khi nút được bấm xử lý click.
+      // Không có flushSync: bấm "Lưu" khi bàn phím còn mở sẽ lưu với số tiền cũ (hoặc rỗng → không lưu gì).
+      flushSync(() => commitAndClose());
     }
     // capture = true: modal nhập giao dịch có stopPropagation, nghe ở pha capture mới bắt được
     document.addEventListener("click", handleClickOutside, true);
@@ -614,8 +619,8 @@ function AmountInput({ value, onChange, placeholder = "0", align = "left" }) {
         const delta = rect.bottom - visibleBottom;
         if (delta > 0 || rect.top < 0) {
           const dy = delta > 0 ? delta : rect.top - 16;
-          if (scroller !== document.body) scroller.scrollBy({ top: dy, behavior: "smooth" });
-          else window.scrollBy({ top: dy, behavior: "smooth" });
+          if (scroller !== document.body) scroller.scrollBy({ top: dy, behavior: "auto" });
+          else window.scrollBy({ top: dy, behavior: "auto" });
         }
       });
     });
@@ -644,18 +649,19 @@ function AmountInput({ value, onChange, placeholder = "0", align = "left" }) {
 
   return (
     <div ref={wrapRef} style={{ position: "relative" }}>
-      <input
+      {/* Nút thay cho <input readOnly>: iOS không tự cuộn trang khi chạm vào nút, nên bàn phím số không bị lệch vùng chạm */}
+      <button
+        type="button"
         ref={inputRef}
         data-amount-input=""
-        inputMode="none"
-        readOnly
-        className="mono"
+        className="amount-field mono"
+        aria-label={placeholder !== "0" ? placeholder : "Số tiền"}
+        aria-expanded={open}
         style={{ textAlign: align, ...(open ? { borderColor: COLORS.cream } : {}) }}
-        placeholder={placeholder}
-        value={display}
         onClick={openPad}
-        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openPad(); } }}
-      />
+      >
+        {display ? display : <span style={{ color: COLORS.textMuted }}>{placeholder}</span>}
+      </button>
       {open && createPortal(
         <div
           ref={padRef}
@@ -1795,6 +1801,8 @@ export default function App() {
   const [reportFrom, setReportFrom] = useState(firstDayThisMonth());
   const [reportTo, setReportTo] = useState(lastDayNextMonth());
   const [stmtRows, setStmtRows] = useState([]);
+  const [returnToReconcile, setReturnToReconcile] = useState(false); // lưu xong GD tạo từ sao kê thì quay lại màn đối chiếu
+  useEffect(() => { if (!entryOpen) setReturnToReconcile(false); }, [entryOpen]);
   const [stmtBank, setStmtBank] = useState(null);
   const [stmtFileName, setStmtFileName] = useState("");
   const [stmtLoading, setStmtLoading] = useState(false);
@@ -1975,7 +1983,7 @@ useEffect(() => {
 }, [newRecurring.isInstallment, newRecurring.principal, newRecurring.cycleCount]);
 
     async function saveTx() {
-  if (!form.amount || Number(form.amount) <= 0) return;
+  if (!form.amount || Number(form.amount) <= 0) { showToast("Nhập số tiền trước khi lưu"); return; }
   const groupWord = entryType === "income" ? "khoản thu gộp" : "hóa đơn gộp";
   const isRefundLine = (l) => entryType === "income" && !!l.refund;
   const splitLinesValid = () => splitLines.every((l) => Number(l.amount) > 0 && (isRefundLine(l) ? l.refundForTxId : l.category));
@@ -2066,12 +2074,13 @@ useEffect(() => {
     resetEntryForm();
     showToast(`Đã lưu ${groupWord} (${payloads.length} khoản)`);
     setEntryOpen(false);
+    if (returnToReconcile) setTab("baocao");
     return;
   }
 
   let payload;
   if (entryType === "transfer") {
-    if (form.fromAccountId === form.toAccountId) return;
+    if (form.fromAccountId === form.toAccountId) { showToast("Tài khoản chuyển và nhận phải khác nhau"); return; }
     payload = txToDb({ type: "transfer", date: form.date, amount: Number(form.amount), accountId: form.fromAccountId, toAccountId: form.toAccountId, note: form.note });
     } else {
     const original = editingId ? txs.find((t) => t.id === editingId) : null;
@@ -2079,19 +2088,20 @@ useEffect(() => {
   }
   if (editingId) {
     const { data, error } = await supabase.from("transactions").update(payload).eq("id", editingId).select().single();
-    if (error) { console.error(error); return; }
+    if (error) { console.error(error); showToast("Không lưu được: " + error.message); return; }
     setTxs(txs.map((t) => t.id === editingId ? txFromDb(data) : t));
     setEditingId(null);
     showToast("Đã cập nhật giao dịch");
     setEntryOpen(false);
   } else {
     const { data, error } = await supabase.from("transactions").insert(payload).select().single();
-    if (error) { console.error(error); return; }
-    setTxs([txFromDb(data), ...txs]);
+    if (error) { console.error(error); showToast("Không lưu được: " + error.message); return; }
+    setTxs((prev) => [txFromDb(data), ...prev]);
   }
   setForm({ ...form, amount: "", note: "", vendor: "" });
-  showToast("Đã lưu giao dịch");
+  showToast(form.date !== todayISO() ? `Đã lưu giao dịch ngày ${fmtDate(form.date)}` : "Đã lưu giao dịch");
   setEntryOpen(false);
+  if (returnToReconcile) setTab("baocao");
 }
 
     async function removeTx(id) {
@@ -2224,7 +2234,9 @@ useEffect(() => {
   function startTxFromStatement(srow, accountId) {
     resetEntryForm();
     setEntryType(srow.isCredit ? "income" : "expense");
-    setForm((f) => ({ ...f, date: srow.date, amount: String(srow.amount), accountId: accountId || f.accountId }));
+    const desc = (srow.desc || "").replace(/https?:\/\/\S+/g, "").replace(/\s{2,}/g, " ").trim();
+    setForm((f) => ({ ...f, date: srow.date, amount: String(srow.amount), accountId: accountId || f.accountId, note: desc }));
+    setReturnToReconcile(true);
     setTab("nhap");
     setEntryOpen(true);
   }
@@ -3113,6 +3125,11 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
   input, select {
     background: ${COLORS.surface2}; border: 1px solid ${COLORS.border}; color: ${COLORS.textPrimary};
     border-radius: 6px; padding: 10px 12px; font-size: 16px; width: 100%; line-height: 1.3;
+  }
+  .amount-field {
+    display: block; background: ${COLORS.surface2}; border: 1px solid ${COLORS.border}; color: ${COLORS.textPrimary};
+    border-radius: 6px; padding: 10px 12px; font-size: 16px; width: 100%; line-height: 1.3; min-height: 42px;
+    cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
   }
 
   .chip-row { -ms-overflow-style: none; scrollbar-width: none; }
