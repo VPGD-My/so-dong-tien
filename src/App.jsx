@@ -1759,13 +1759,13 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
 
 // Supabase chỉ trả tối đa 1000 dòng mỗi lần gọi. Không chia trang thì khi có hơn 1000 giao dịch,
 // các giao dịch CŨ NHẤT bị bỏ sót và số dư mọi tài khoản bị lệch mà không báo lỗi.
-async function fetchAllRows(table, orderCol) {
+async function fetchAllRows(table, orderCol, activeOnly = false) {
   const PAGE = 1000;
   let all = [];
   for (let from = 0; ; from += PAGE) {
-    const { data, error } = await supabase
-      .from(table)
-      .select("*")
+    let q = supabase.from(table).select("*");
+    if (activeOnly) q = q.eq("is_deleted", false); // xóa mềm: bỏ qua giao dịch đã xóa
+    const { data, error } = await q
       .order(orderCol, { ascending: false })
       .order("id", { ascending: true }) // thứ tự cố định để các trang không trùng / sót dòng
       .range(from, from + PAGE - 1);
@@ -1797,6 +1797,8 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [toast, setToast] = useState("");
+  const [trash, setTrash] = useState(null); // null = chưa tải
+  const [trashLoading, setTrashLoading] = useState(false);
   const [newAcc, setNewAcc] = useState({ name: "", type: "debit", statementDay: 15, dueDay: 5, dueMonthOffset: 1, includeNetWorth: true, openingBalance: "", creditLimit: "" });
 
   const [tab, setTab] = useState("nhap");
@@ -1962,7 +1964,7 @@ useEffect(() => {
 useEffect(() => {
   if (!session) return;
   Promise.all([
-    fetchAllRows("transactions", "date"),
+    fetchAllRows("transactions", "date", true),
     supabase.from("accounts").select("*").order("created_at"),
     supabase.from("categories").select("*"),
     supabase.from("members").select("*"),
@@ -2036,8 +2038,8 @@ useEffect(() => {
     const updatedLines = splitLines.filter((l) => originalSplitIds.includes(l.id));
 
     if (removedIds.length) {
-      const { error } = await supabase.from("transactions").delete().in("id", removedIds);
-      if (error) { console.error(error); showToast("Không xóa được khoản cũ"); return; }
+      const { error } = await supabase.rpc("soft_delete_transactions", { p_ids: removedIds });
+      if (error) { console.error(error); showToast("Không xóa được khoản cũ: " + error.message); return; }
     }
 
     let updatedRows = [];
@@ -2135,9 +2137,10 @@ useEffect(() => {
     if (siblings.length && !window.confirm(`Đây là khoản gốc của một kỳ định kỳ gộp. Xóa sẽ xóa cả ${siblings.length + 1} khoản của kỳ này. Tiếp tục?`)) return;
     const ids = [id, ...siblings.map((s) => s.id)];
 
-    const { error } = await supabase.from("transactions").delete().in("id", ids);
-    if (error) { console.error(error); return; }
-    setTxs(txs.filter((t) => !ids.includes(t.id)));
+    const { error } = await supabase.rpc("soft_delete_transactions", { p_ids: ids });
+    if (error) { console.error(error); showToast("Không xóa được: " + error.message); return; }
+    setTxs((prev) => prev.filter((t) => !ids.includes(t.id)));
+    setTrash(null); // thùng rác tải lại khi mở
     // Khoản con của kỳ định kỳ gộp (không có occurrence_index) không ảnh hưởng done_count
     const isRecurringSplitChild = !!(target.recurringId && target.splitGroupId && target.occurrenceIndex == null);
     if (target.recurringId && !isRecurringSplitChild) {
@@ -2151,7 +2154,54 @@ useEffect(() => {
         if (!rErr) setRecurring((prev) => prev.map((x) => x.id === r.id ? { ...x, doneCount: newDoneCount } : x));
       }
     }
-    showToast(ids.length > 1 ? `Đã xóa ${ids.length} khoản` : "Đã xóa giao dịch");
+    showToast(`${ids.length > 1 ? `Đã xóa ${ids.length} khoản` : "Đã xóa giao dịch"} · khôi phục trong Cài đặt › Giao dịch đã xóa`);
+  }
+
+  // ---------- Thùng rác: giao dịch đã xóa mềm ----------
+  async function loadTrash() {
+    setTrashLoading(true);
+    const { data, error } = await supabase
+      .from("transactions")
+      .select("id, date, type, amount, category, note, vendor, account_id, to_account_id, split_group_id, recurring_id, deleted_occurrence_index, deleted_at")
+      .eq("is_deleted", true)
+      .order("deleted_at", { ascending: false })
+      .limit(300);
+    setTrashLoading(false);
+    if (error) { console.error(error); showToast("Không tải được thùng rác: " + error.message); return; }
+    // Gộp các khoản bị xóa cùng lúc trong cùng một nhóm gộp thành 1 dòng
+    const groups = [];
+    const byKey = new Map();
+    (data || []).forEach((r) => {
+      const key = r.split_group_id ? r.split_group_id + "|" + r.deleted_at : r.id;
+      if (!byKey.has(key)) { const g = { key, rows: [] }; byKey.set(key, g); groups.push(g); }
+      byKey.get(key).rows.push(r);
+    });
+    setTrash(groups);
+  }
+
+  async function restoreTrashGroup(g) {
+    const ids = g.rows.map((r) => r.id);
+    const { data, error } = await supabase.rpc("restore_transactions", { p_ids: ids });
+    if (error) { console.error(error); showToast("Không khôi phục được: " + error.message); return; }
+    const restored = (data || []).map(txFromDb);
+    setTxs((prev) => [...restored, ...prev.filter((t) => !ids.includes(t.id))]);
+    setTrash((prev) => (prev || []).filter((x) => x.key !== g.key));
+    // Kỳ định kỳ: nếu kỳ được trả về đúng chỗ cuối cùng thì tăng lại số kỳ đã ghi
+    let lostSlot = 0;
+    for (const r of g.rows) {
+      if (r.deleted_occurrence_index == null) continue;
+      const back = restored.find((t) => t.id === r.id);
+      if (!back || back.occurrenceIndex == null) { lostSlot++; continue; }
+      const rec = recurring.find((x) => x.id === back.recurringId);
+      if (rec && back.occurrenceIndex >= rec.doneCount) {
+        const newDone = back.occurrenceIndex + 1;
+        const { error: rErr } = await supabase.from("recurring_items").update({ done_count: newDone }).eq("id", rec.id);
+        if (!rErr) setRecurring((prev) => prev.map((x) => (x.id === rec.id ? { ...x, doneCount: newDone } : x)));
+      }
+    }
+    showToast(lostSlot
+      ? "Đã khôi phục. Kỳ định kỳ này đã được ghi nhận lại, kiểm tra xem có bị trùng không."
+      : `Đã khôi phục ${ids.length > 1 ? ids.length + " khoản" : "giao dịch"}`);
   }
 
   function showToast(msg) {
@@ -3935,6 +3985,48 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               <input placeholder="Thêm NCC" value={newVendorName} onChange={(e) => setNewVendorName(e.target.value)} />
               <button onClick={addVendor} className="sans px-3 rounded-md" style={{ border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>+</button>
             </div>
+          </Section>
+
+          <Section title="Giao dịch đã xóa" accent>
+            {trash === null ? (
+              <button onClick={loadTrash} disabled={trashLoading} className="sans text-sm w-full rounded-md"
+                style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
+                {trashLoading ? "Đang tải…" : "Xem giao dịch đã xóa"}
+              </button>
+            ) : trash.length === 0 ? (
+              <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có giao dịch nào đã xóa.</p>
+            ) : (
+              <div className="space-y-1">
+                <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>Giao dịch đã xóa không tính vào số dư. Khôi phục để tính lại.</p>
+                {trash.map((g) => {
+                  const first = g.rows[0];
+                  const total = g.rows.reduce((s, r) => s + Number(r.amount), 0);
+                  const sign = first.type === "income" ? "+" : first.type === "expense" ? "-" : "";
+                  const color = first.type === "income" ? COLORS.accent : first.type === "expense" ? COLORS.expense : COLORS.textSecondary;
+                  const desc = first.note || first.vendor || first.category || (first.type === "transfer" ? "Chuyển khoản" : "—");
+                  const acc = accounts.find((a) => a.id === first.account_id);
+                  const dt = new Date(first.deleted_at);
+                  return (
+                    <div key={g.key} className="flex items-center gap-2 py-2" style={{ borderBottom: "1px dashed " + COLORS.border }}>
+                      <div className="flex-1 min-w-0">
+                        <p className="sans text-sm" style={{ color: COLORS.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {fmtDate(first.date)} · {desc}{g.rows.length > 1 ? ` · ${g.rows.length} khoản` : ""}
+                        </p>
+                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>
+                          {acc?.name || "—"} · xóa lúc {String(dt.getDate()).padStart(2, "0")}/{String(dt.getMonth() + 1).padStart(2, "0")} {String(dt.getHours()).padStart(2, "0")}:{String(dt.getMinutes()).padStart(2, "0")}
+                        </p>
+                      </div>
+                      <span className="mono text-sm" style={{ color, flexShrink: 0 }}>{sign}{fmtVND(total)}</span>
+                      <button onClick={() => restoreTrashGroup(g)} className="sans text-xs rounded-md px-3"
+                        style={{ minHeight: 36, border: "1px solid " + COLORS.accent, color: COLORS.accent, flexShrink: 0 }}>
+                        Khôi phục
+                      </button>
+                    </div>
+                  );
+                })}
+                <button onClick={loadTrash} className="sans text-xs w-full mt-1" style={{ minHeight: 36, color: COLORS.textMuted }}>Tải lại</button>
+              </div>
+            )}
           </Section>
 
           <Section title="Thêm tài khoản mới" id="add-account-section" accent>
