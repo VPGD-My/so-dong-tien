@@ -1427,6 +1427,383 @@ function PlanAmountCell({ value, onChange, edited, onReset }) {
   );
 }
 
+// Tính kế hoạch dòng tiền cho tháng (tháng hiện tại + offset). offset = 1: tháng sau; 0: tháng này; -1: tháng trước.
+// Số tự động được tính như khi lập kế hoạch vào tháng liền trước tháng đó.
+function computePlanCalc({ txs, accounts, recurring, basisKey, defaultSaving, offset }) {
+    const today = new Date();
+    const todayStr = toISODate(today);
+    const target = new Date(today.getFullYear(), today.getMonth() + offset, 1);
+    const ref = new Date(target.getFullYear(), target.getMonth() - 1, 1);
+    const planStart = toISODate(target);
+    const planEnd = toISODate(new Date(target.getFullYear(), target.getMonth() + 1, 0));
+    const inPlan = (d) => { const s = toISODate(d); return s >= planStart && s <= planEnd; };
+    const accById = Object.fromEntries(accounts.map((a) => [a.id, a]));
+    const isCredit = (accId) => accById[accId]?.type === "credit";
+    const y = ref.getFullYear(), m = ref.getMonth();
+    const BASES = {
+      prev: { label: `Tháng ${new Date(y, m - 1, 1).getMonth() + 1}`, months: [ymKey(y, m - 1)] },
+      cur: { label: `Tháng ${m + 1}`, months: [ymKey(y, m)], partial: ymKey(y, m) === ymKey(today.getFullYear(), today.getMonth()) },
+      avg: { label: "TB 3 tháng", months: [ymKey(y, m - 3), ymKey(y, m - 2), ymKey(y, m - 1)] },
+    };
+    const basis = BASES[basisKey] ? basisKey : "prev";
+    const base = BASES[basis];
+    const div = base.months.length;
+    const inBase = (dateStr) => base.months.includes(dateStr.slice(0, 7));
+    const txById = Object.fromEntries(txs.map((t) => [t.id, t]));
+
+    // --- Lương: tổng lương của tháng gần nhất có nhận lương (tìm lùi tối đa 6 tháng)
+    let salaryAuto = 0, salaryNote = "Chưa có khoản lương nào trong 6 tháng gần đây", salaryDay = null;
+    for (let k = 0; k < 6; k++) {
+      const key = ymKey(y, m - k);
+      const list = txs.filter((t) => t.type === "income" && !t.refundForTxId && isSalaryCat(t.category) && t.date.slice(0, 7) === key);
+      if (list.length) {
+        salaryAuto = list.reduce((s, t) => s + Number(t.amount), 0);
+        const last = list.map((t) => t.date).sort().pop();
+        salaryNote = `Theo lương nhận ngày ${fmtDate(last)}`;
+        salaryDay = Number(last.slice(8, 10));
+        break;
+      }
+    }
+
+    // --- Thu nhập khác (không phải lương, không phải hoàn tiền)
+    const otherAuto = txs
+      .filter((t) => t.type === "income" && !t.refundForTxId && !isSalaryCat(t.category) && !isCredit(t.accountId) && inBase(t.date))
+      .reduce((s, t) => s + Number(t.amount), 0) / div;
+
+    // --- Để dành: mặc định đã lưu, nếu chưa có thì lấy số đã chuyển vào TK tích lũy ở tháng cơ sở
+    const savingsAccIds = new Set(accounts.filter((a) => a.type === "savings").map((a) => a.id));
+    const savingFromHistory = txs
+      .filter((t) => t.type === "transfer" && savingsAccIds.has(t.toAccountId) && inBase(t.date))
+      .reduce((s, t) => s + Number(t.amount), 0) / div;
+    const savingAuto = defaultSaving ?? savingFromHistory;
+    const savingNote = defaultSaving != null ? "Mục tiêu hằng tháng đã lưu" : `Theo số đã chuyển vào TK tích lũy, ${base.label.toLowerCase()}`;
+
+    // --- Thẻ tín dụng: dư nợ đến hạn trong tháng kế hoạch + khoản định kỳ trên thẻ sắp ghi trong kỳ
+    const cards = accounts.filter((a) => a.type === "credit" && a.statementDay && a.dueDay).map((acc) => {
+      let cutoff = null;
+      for (let k = -2; k <= 2 && !cutoff; k++) {
+        const c = new Date(y, m + k, acc.statementDay);
+        if (inPlan(dueDateForCutoff(c, acc))) cutoff = c;
+      }
+      const swipedList = txs.filter((t) => t.accountId === acc.id && (t.type === "expense" || t.type === "income") && inPlan(getCashFlowDate(t, acc)));
+      const swiped = swipedList.reduce((s, t) => s + (t.type === "expense" ? 1 : -1) * Number(t.amount), 0);
+      const upcoming = [];
+      recurring.filter((r) => r.isActive && r.accountId === acc.id).forEach((r) => {
+        for (let n = r.doneCount, guard = 0; guard < 60 && (r.cycleCount === 0 || n < r.cycleCount); n++, guard++) {
+          const od = occurrenceDate(r, acc, n);
+          if (toISODate(od) > planEnd) break;
+          if (inPlan(getCashFlowDate({ date: toISODate(od) }, acc))) {
+            upcoming.push({ key: r.id + "-" + n, name: r.name, date: od, amount: Number(r.amount), tag: r.cycleCount > 0 ? `kỳ ${n + 1}/${r.cycleCount}` : null });
+          }
+        }
+      });
+      const upcomingTotal = upcoming.reduce((s, u) => s + u.amount, 0);
+      const periodStart = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth() - 1, acc.statementDay) : null;
+      const periodEnd = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth(), cutoff.getDate() - 1) : null;
+      const due = cutoff ? dueDateForCutoff(cutoff, acc) : null;
+      return {
+        acc, swiped, swipedCount: swipedList.filter((t) => t.type === "expense").length, upcoming, upcomingTotal,
+        total: Math.max(0, swiped + upcomingTotal), periodStart, periodEnd, due,
+        stillOpen: periodEnd ? toISODate(periodEnd) >= todayStr : false,
+      };
+    }).filter((c) => c.total > 0 || c.upcoming.length);
+
+    // --- Định kỳ ngoài thẻ: các kỳ chưa ghi rơi vào tháng kế hoạch
+    const recs = [];
+    recurring.filter((r) => r.isActive && !isCredit(r.accountId)).forEach((r) => {
+      const acc = accById[r.accountId];
+      const dates = [];
+      // Tính cả kỳ đã ghi nhận, để so kế hoạch với thực hiện của tháng đang xem / đã qua
+      for (let n = Math.max(0, r.doneCount - 400), guard = 0; guard < 800 && (r.cycleCount === 0 || n < r.cycleCount); n++, guard++) {
+        const od = occurrenceDate(r, acc, n);
+        if (toISODate(od) > planEnd) break;
+        if (toISODate(od) >= planStart) dates.push({ date: od, n });
+      }
+      if (!dates.length) return;
+      const last = dates[dates.length - 1];
+      recs.push({
+        id: r.id, name: r.name, amount: Number(r.amount) * dates.length, day: dates[0].date.getDate(),
+        sub: `${dates.length > 1 ? dates.length + " lần, " : "Ghi ngày "}${dates.map((d) => fmtDM(d.date)).join(", ")}${acc ? " từ " + acc.name : ""}${r.cycleCount > 0 ? ` · kỳ ${last.n + 1}/${r.cycleCount}` : ""}`,
+      });
+    });
+
+    // --- Chi tiêu theo danh mục ngoài thẻ tín dụng, đã loại khoản định kỳ, đã trừ hoàn tiền
+    const byCat = {};
+    txs.forEach((t) => {
+      if (t.type !== "expense" || t.recurringId || isCredit(t.accountId) || !inBase(t.date)) return;
+      const c = t.category || "Khác";
+      byCat[c] = (byCat[c] || 0) + Number(t.amount);
+    });
+    txs.forEach((t) => {
+      if (t.type !== "income" || !t.refundForTxId || !inBase(t.date)) return;
+      const o = txById[t.refundForTxId];
+      if (!o || o.type !== "expense" || o.recurringId || isCredit(o.accountId)) return;
+      const c = o.category || "Khác";
+      if (byCat[c] != null) byCat[c] = Math.max(0, byCat[c] - Number(t.amount));
+    });
+    const cats = Object.entries(byCat).map(([name, v]) => ({ name, amount: v / div })).filter((c) => c.amount > 0).sort((a, b) => b.amount - a.amount);
+
+    return { BASES, basis, base, salaryAuto, salaryNote, salaryDay, otherAuto, savingAuto, savingNote, cards, recs, cats };
+}
+
+// Các dòng kế hoạch (đã áp tuỳ chỉnh) — dùng để lưu bản chốt và để so với thực hiện
+function buildPlanLines(calc, plan) {
+  const L = [];
+  L.push({ g: "thu", key: "salary", n: "Lương", sub: plan.salary != null ? "Đã chỉnh tay" : calc.salaryNote, p: Math.round(plan.salary ?? calc.salaryAuto), due: calc.salaryDay });
+  L.push({ g: "thu", key: "other", n: "Thu nhập khác", sub: plan.other != null ? "Đã chỉnh tay" : `Theo ${calc.base.label.toLowerCase()}`, p: Math.round(plan.other ?? calc.otherAuto) });
+  (plan.extraInc || []).forEach((r) => L.push({ g: "thu", key: "x:" + r.id, n: r.name || "Khoản thu thêm", p: Math.round(Number(r.amount) || 0), manual: true }));
+  calc.cards.forEach((c) => L.push({ g: "the", key: c.acc.id, n: c.acc.name, sub: c.periodStart ? `Sao kê ${fmtDM(c.periodStart)} – ${fmtDM(c.periodEnd)} · hạn ${fmtDM(c.due)}` : "", p: Math.round(c.total), due: c.due ? c.due.getDate() : null }));
+  L.push({ g: "dd", key: "saving", n: "Chuyển vào TK tích lũy", p: Math.round(plan.saving ?? calc.savingAuto) });
+  calc.recs.filter((r) => !plan.offRecs?.[r.id]).forEach((r) => L.push({ g: "dk", key: r.id, n: r.name, sub: r.sub, p: Math.round(r.amount), due: r.day }));
+  calc.cats.filter((c) => !plan.offCats?.[c.name]).forEach((c) => L.push({ g: "dm", key: c.name, n: c.name, p: Math.round(c.amount) }));
+  (plan.extraExp || []).forEach((r) => L.push({ g: "dm", key: "x:" + r.id, n: r.name || "Khoản chi thêm", p: Math.round(Number(r.amount) || 0), manual: true }));
+  return L.filter((l) => l.p > 0 || l.g === "thu");
+}
+
+// Đánh giá 1 dòng kế hoạch so với thực hiện
+function judgePlanLine(l, day, days) {
+  const past = day >= days, pace = day / days;
+  if (l.manual) return { c: "in", t: "Tự theo dõi" };
+  if (!l.p && l.a) return { c: "ov", t: "Ngoài kế hoạch", r: `Chi ${fmtVND(l.a)} cho khoản không có trong kế hoạch`, flag: true };
+  if (l.g === "thu") {
+    if (l.a >= l.p) return { c: "ok", t: l.a > l.p ? `Hơn ${fmtVND(l.a - l.p)}` : "Đã nhận đủ" };
+    if (!past && l.due && day > l.due && !l.a) return { c: "wa", t: "Chưa nhận", r: `Thường nhận trước ngày ${l.due}, đến nay chưa thấy`, flag: true };
+    if (past) return { c: "wa", t: `Thiếu ${fmtVND(l.p - l.a)}`, r: `Thu ít hơn kế hoạch ${fmtVND(l.p - l.a)}`, flag: true };
+    return { c: "in", t: `Còn ${fmtVND(l.p - l.a)}` };
+  }
+  if (l.g === "dm") {
+    const used = l.p ? l.a / l.p : 0;
+    if (l.a > l.p) return { c: "ov", t: `Vượt ${Math.round((used - 1) * 100)}%`, r: `Chi ${fmtVND(l.a)}, vượt kế hoạch ${fmtVND(l.a - l.p)}`, flag: true };
+    if (!past && used > pace * 1.3 && used >= 0.4) return { c: "wa", t: "Chi nhanh", r: `Đã dùng ${Math.round(used * 100)}% kế hoạch khi tháng mới qua ${Math.round(pace * 100)}%`, flag: true };
+    return { c: "ok", t: past ? (l.a < l.p ? `Dư ${fmtVND(l.p - l.a)}` : "Đúng kế hoạch") : `Còn ${fmtVND(l.p - l.a)}` };
+  }
+  if (l.a >= l.p) return { c: "ok", t: "Đã xong" };
+  if (past) return { c: "ov", t: `Thiếu ${fmtVND(l.p - l.a)}`, r: l.g === "dd" ? `Mới chuyển ${fmtVND(l.a)} / ${fmtVND(l.p)} vào tiết kiệm` : `Chưa thực hiện đủ, còn ${fmtVND(l.p - l.a)}`, flag: true };
+  if (l.due && l.due >= day && l.due - day <= 7) return { c: "wa", t: `Hạn ngày ${l.due}`, r: `Còn ${l.due - day} ngày đến hạn, chưa thực hiện`, flag: l.g !== "dd" };
+  if (l.due && l.due < day) return { c: "ov", t: "Quá hạn", r: `Đã qua ngày ${l.due} mà chưa thực hiện`, flag: true };
+  return { c: "in", t: l.due ? `Hạn ngày ${l.due}` : "Chưa đến lúc" };
+}
+
+const PLAN_GROUPS = [["thu", "Thu"], ["the", "Thanh toán thẻ tín dụng"], ["dd", "Để dành"], ["dk", "Định kỳ"], ["dm", "Chi tiêu theo danh mục"]];
+const STATUS_COLOR = { ok: COLORS.accent, wa: COLORS.warn, ov: COLORS.expense, in: COLORS.textSecondary };
+
+function PlanStatus({ j }) {
+  return <span className="sans" style={{ fontSize: 11, padding: "1px 6px", borderRadius: 5, border: "1px solid " + STATUS_COLOR[j.c], color: STATUS_COLOR[j.c], whiteSpace: "nowrap", flexShrink: 0 }}>{j.t}</span>;
+}
+
+function PlanVsActual({ txs, accounts, recurring, offset }) {
+  const today = new Date();
+  const target = new Date(today.getFullYear(), today.getMonth() + offset, 1);
+  const monthKey = ymKey(target.getFullYear(), target.getMonth());
+  const start = toISODate(target);
+  const end = toISODate(new Date(target.getFullYear(), target.getMonth() + 1, 0));
+  const days = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  const day = offset < 0 ? days : today.getDate();
+  const [row, setRow] = useState(null);
+  const [def, setDef] = useState(null);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    setLoaded(false);
+    supabase.from("cashflow_plans").select("month, data").in("month", [monthKey, "default"]).then(({ data, error }) => {
+      if (!alive) return;
+      if (error) console.error("cashflow_plans:", error);
+      setRow(data?.find((r) => r.month === monthKey)?.data || null);
+      setDef(data?.find((r) => r.month === "default")?.data?.saving ?? null);
+      setLoaded(true);
+    });
+    return () => { alive = false; };
+  }, [monthKey]);
+
+  const view = useMemo(() => {
+    if (!loaded) return null;
+    const plan = { ...PLAN_EMPTY, ...(row || {}) };
+    const fromSnapshot = !!plan.snapshot?.lines?.length;
+    const lines = fromSnapshot
+      ? plan.snapshot.lines.map((l) => ({ ...l }))
+      : buildPlanLines(computePlanCalc({ txs, accounts, recurring, basisKey: plan.basis, defaultSaving: def, offset }), plan);
+
+    const accById = Object.fromEntries(accounts.map((a) => [a.id, a]));
+    const isCredit = (id) => accById[id]?.type === "credit";
+    const savingIds = new Set(accounts.filter((a) => a.type === "savings").map((a) => a.id));
+    const inM = txs.filter((t) => t.date >= start && t.date <= end);
+    const txById = Object.fromEntries(txs.map((t) => [t.id, t]));
+    const sum = (list) => list.reduce((s, t) => s + Number(t.amount), 0);
+    // Chi theo danh mục (ngoài thẻ tín dụng, không tính định kỳ), đã trừ hoàn tiền trong tháng
+    const catActual = {};
+    inM.forEach((t) => { if (t.type === "expense" && !t.recurringId && !isCredit(t.accountId)) catActual[t.category || "Khác"] = (catActual[t.category || "Khác"] || 0) + Number(t.amount); });
+    inM.forEach((t) => {
+      if (t.type !== "income" || !t.refundForTxId) return;
+      const o = txById[t.refundForTxId];
+      if (o && o.type === "expense" && !o.recurringId && !isCredit(o.accountId) && catActual[o.category || "Khác"] != null) catActual[o.category || "Khác"] = Math.max(0, catActual[o.category || "Khác"] - Number(t.amount));
+    });
+    const actualOf = (l) => {
+      if (l.manual) return null;
+      if (l.key === "salary") return sum(inM.filter((t) => t.type === "income" && !t.refundForTxId && isSalaryCat(t.category) && !isCredit(t.accountId)));
+      if (l.key === "other") return sum(inM.filter((t) => t.type === "income" && !t.refundForTxId && !isSalaryCat(t.category) && !isCredit(t.accountId)));
+      if (l.g === "the") return sum(inM.filter((t) => (t.type === "transfer" && t.toAccountId === l.key) || (t.type === "income" && t.accountId === l.key && !t.refundForTxId)));
+      if (l.key === "saving") return sum(inM.filter((t) => t.type === "transfer" && savingIds.has(t.toAccountId)));
+      if (l.g === "dk") return sum(inM.filter((t) => t.recurringId === l.key && t.type === "expense"));
+      if (l.g === "dm") return catActual[l.key] || 0;
+      return 0;
+    };
+    lines.forEach((l) => { l.a = actualOf(l); });
+    // Khoản chi thực tế không có trong kế hoạch
+    const planned = new Set(lines.filter((l) => l.g === "dm").map((l) => l.key));
+    Object.entries(catActual).forEach(([c, v]) => { if (v > 0 && !planned.has(c)) lines.push({ g: "dm", key: c, n: c, p: 0, a: v }); });
+    const plannedRec = new Set(lines.filter((l) => l.g === "dk").map((l) => l.key));
+    const recName = Object.fromEntries(recurring.map((r) => [r.id, r.name]));
+    const recActual = {};
+    inM.forEach((t) => { if (t.type === "expense" && t.recurringId && !isCredit(t.accountId) && !plannedRec.has(t.recurringId)) recActual[t.recurringId] = (recActual[t.recurringId] || 0) + Number(t.amount); });
+    Object.entries(recActual).forEach(([id, v]) => lines.push({ g: "dk", key: id, n: recName[id] || "Khoản định kỳ", p: 0, a: v }));
+
+    const J = lines.map((l) => ({ l, j: judgePlanLine(l, day, days) }));
+    const tot = (pred, k) => lines.filter(pred).reduce((s, l) => s + (l[k] || 0), 0);
+    const isThu = (l) => l.g === "thu";
+    const thuP = tot(isThu, "p"), chiP = tot((l) => !isThu(l), "p");
+    const thuA = tot(isThu, "a"), chiA = tot((l) => !isThu(l), "a");
+    const past = day >= days;
+    const forecast = lines.reduce((s, l) => { const v = l.a == null ? l.p : past ? l.a : Math.max(l.a, l.p); return s + (isThu(l) ? v : -v); }, 0);
+    return { J, flags: J.filter((x) => x.j.flag), thuP, chiP, thuA, chiA, forecast, past, fromSnapshot, savedAt: plan.snapshot?.savedAt };
+  }, [loaded, row, def, txs, accounts, recurring, offset, start, end, day, days]);
+
+  if (!view) return <p className="sans text-xs" style={{ color: COLORS.textSecondary }}>Đang tải kế hoạch…</p>;
+  const label = `${pad(target.getMonth() + 1)}/${target.getFullYear()}`;
+  const pace = Math.round((day / days) * 100);
+  const money = (v) => <span className="mono">{fmtVND(v)}</span>;
+  const kpi = (t, v) => (
+    <div className="rounded-lg p-2.5" style={{ background: COLORS.surface2 }}>
+      <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>{t}</p>
+      <p className="mono text-sm" style={{ color: v >= 0 ? COLORS.accent : COLORS.expense, fontWeight: 700 }}>{fmtVND(v)}</p>
+    </div>
+  );
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl p-4 space-y-3" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border }}>
+        <div className="flex justify-between items-baseline">
+          <p style={{ fontSize: 17, fontWeight: 600 }}>{view.past ? `Kết quả tháng ${label}` : `Tháng ${label} · ngày ${day}/${days}`}</p>
+          <p className="sans text-xs" style={{ color: COLORS.textSecondary }}>{view.past ? "đã kết thúc" : `đã qua ${pace}% tháng`}</p>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          {kpi("Kế hoạch dư", view.thuP - view.chiP)}
+          {kpi(view.past ? "Thực tế dư" : "Đến nay", view.thuA - view.chiA)}
+          {kpi(view.past ? "Chênh lệch" : "Dự báo cuối tháng", view.past ? view.thuA - view.chiA - (view.thuP - view.chiP) : view.forecast)}
+        </div>
+        <div className="flex justify-between sans text-xs" style={{ color: COLORS.textSecondary }}>
+          <span>Thu {money(view.thuA)} / {money(view.thuP)}</span>
+          <span>Chi {money(view.chiA)} / {money(view.chiP)}</span>
+        </div>
+        <p className="sans" style={{ fontSize: 11, color: view.fromSnapshot ? COLORS.textMuted : COLORS.warn, lineHeight: 1.5 }}>
+          {view.fromSnapshot
+            ? `So với kế hoạch đã lưu ngày ${fmtDate(view.savedAt.slice(0, 10))}.`
+            : "Tháng này chưa có bản kế hoạch đã lưu, nên kế hoạch được ước tính lại theo dữ liệu các tháng trước. Từ tháng sau, kế hoạch bạn lập sẽ được lưu lại để so."}
+        </p>
+      </div>
+
+      {view.flags.length > 0 && (
+        <div className="rounded-xl p-4 space-y-2" style={{ background: COLORS.surface, border: "1px solid " + COLORS.warn }}>
+          <p className="sans text-sm" style={{ color: COLORS.warn, fontWeight: 700 }}>Cần xem lại ({view.flags.length})</p>
+          {view.flags.map(({ l, j }) => (
+            <div key={l.g + l.key} className="flex justify-between items-start gap-2">
+              <div className="min-w-0">
+                <p className="sans text-sm" style={{ fontWeight: 600 }}>{l.n}</p>
+                <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>{j.r}</p>
+              </div>
+              <PlanStatus j={j} />
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="rounded-xl p-4" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border }}>
+        {PLAN_GROUPS.map(([g, title]) => {
+          const ls = view.J.filter((x) => x.l.g === g);
+          if (!ls.length) return null;
+          return (
+            <div key={g}>
+              <p className="sans text-xs pt-3" style={{ color: COLORS.textSecondary, fontWeight: 600 }}>{title}</p>
+              {ls.map(({ l, j }) => {
+                const pctBar = l.a == null ? 0 : l.p ? Math.min(100, (l.a / l.p) * 100) : 100;
+                const col = j.c === "ov" ? COLORS.expense : j.c === "wa" ? COLORS.warn : g === "thu" ? COLORS.accent : COLORS.transfer;
+                return (
+                  <div key={g + l.key} className="py-2.5" style={{ borderBottom: "1px dashed " + COLORS.border }}>
+                    <div className="flex justify-between items-start gap-2">
+                      <div className="min-w-0">
+                        <p className="sans text-sm">{l.n}</p>
+                        {l.sub && <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>{l.sub}</p>}
+                      </div>
+                      <PlanStatus j={j} />
+                    </div>
+                    {l.a != null && (
+                      <div aria-hidden="true" style={{ position: "relative", height: 8, borderRadius: 999, background: COLORS.surface2, marginTop: 6 }}>
+                        <div style={{ width: pctBar + "%", height: "100%", borderRadius: 999, background: col }} />
+                        {!view.past && g === "dm" && <div style={{ position: "absolute", top: -3, bottom: -3, left: pace + "%", width: 2, background: COLORS.cream, opacity: 0.8 }} />}
+                      </div>
+                    )}
+                    <div className="flex justify-between sans mt-1" style={{ fontSize: 11, color: COLORS.textSecondary }}>
+                      <span>Thực tế {l.a == null ? "—" : money(l.a)}</span>
+                      <span>Kế hoạch {money(l.p)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })}
+        {!view.past && <p className="sans pt-2" style={{ fontSize: 11, color: COLORS.textSecondary }}>Vạch dọc trên thanh chi tiêu là mức “đúng nhịp” theo số ngày đã qua trong tháng.</p>}
+      </div>
+    </div>
+  );
+}
+
+// Kế hoạch tháng: chọn tháng trước / tháng này (so với thực hiện) / tháng sau (lập kế hoạch)
+const SET_SCREENS = {
+  mem: { t: "Thành viên", d: "Người được gán cho từng khoản thu chi, để xem báo cáo theo thành viên." },
+  cat: { t: "Danh mục", d: "Dùng khi nhập giao dịch. Đổi tên ở đây thì các giao dịch cũ đổi theo." },
+  ven: { t: "Nhà cung cấp (NCC)", d: "Nơi mua thường dùng, hiện thành nút chọn nhanh khi nhập hóa đơn." },
+  acc: { t: "Tài khoản", d: "Ngân hàng, thẻ tín dụng, tiền mặt, tiết kiệm. Số dư đầu kỳ là số dư lúc bắt đầu dùng app." },
+  bud: { t: "Ngân sách tháng", d: "Hạn mức chi mỗi tháng theo danh mục, hiện ở tab Ngân sách." },
+  rec: { t: "Khoản định kỳ", d: "Các khoản lặp lại như hóa đơn, trả góp. Ghi nhận ở tab Định kỳ." },
+  close: { t: "Chốt số liệu cuối năm", d: "" },
+  trash: { t: "Giao dịch đã xóa", d: "" },
+};
+
+function setRows(items) {
+  if (!items.length) return <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Chưa có mục nào.</p>;
+  return items.map((it, i) => (
+    <div key={it.key} className="flex items-center gap-2" style={{ minHeight: 48, padding: "4px 0", borderTop: i ? "1px dashed " + COLORS.border : "none" }}>
+      <span className="flex-1 min-w-0 sans text-sm" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{it.label}</span>
+      <button type="button" onClick={it.onEdit} className="sans text-xs px-2" style={{ minHeight: 36, color: COLORS.textSecondary }}>Sửa tên</button>
+      <button type="button" onClick={it.onRemove} className="sans text-xs px-2" style={{ minHeight: 36, color: COLORS.expense }}>Xóa</button>
+    </div>
+  ));
+}
+
+function CashflowPlanSection({ txs, accounts, recurring }) {
+  const [offset, setOffset] = useState(0);
+  const today = new Date();
+  const opts = [-1, 0, 1].map((o) => {
+    const d = new Date(today.getFullYear(), today.getMonth() + o, 1);
+    return { o, l: d.getFullYear() === today.getFullYear() ? `Tháng ${d.getMonth() + 1}` : `Tháng ${d.getMonth() + 1}/${d.getFullYear()}`, d: o < 0 ? "đã qua" : o === 0 ? "tháng này" : "tháng sau" };
+  });
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-3 gap-2">
+        {opts.map((x) => (
+          <button key={x.o} type="button" onClick={() => setOffset(x.o)} aria-pressed={offset === x.o} className="sans rounded-lg"
+            style={{ minHeight: 52, lineHeight: 1.25, fontSize: 13, fontWeight: 600, border: "1px solid " + (offset === x.o ? COLORS.cream : COLORS.border), background: offset === x.o ? COLORS.surface2 : "transparent", color: offset === x.o ? COLORS.cream : COLORS.textSecondary }}>
+            {x.l}<br /><span style={{ fontSize: 11, fontWeight: 400, color: offset === x.o ? COLORS.cream : COLORS.textMuted }}>{x.d}</span>
+          </button>
+        ))}
+      </div>
+      {offset === 1
+        ? <CashflowPlanCard txs={txs} accounts={accounts} recurring={recurring} />
+        : <PlanVsActual key={offset} txs={txs} accounts={accounts} recurring={recurring} offset={offset} />}
+    </div>
+  );
+}
+
 function CashflowPlanCard({ txs, accounts, recurring }) {
   const today = new Date();
   const todayStr = toISODate(today);
@@ -1480,112 +1857,22 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
   const accById = useMemo(() => Object.fromEntries(accounts.map((a) => [a.id, a])), [accounts]);
   const isCredit = (accId) => accById[accId]?.type === "credit";
 
-  const calc = useMemo(() => {
-    const y = today.getFullYear(), m = today.getMonth();
-    const BASES = {
-      prev: { label: `Tháng ${new Date(y, m - 1, 1).getMonth() + 1}`, months: [ymKey(y, m - 1)] },
-      cur: { label: `Tháng ${m + 1}`, months: [ymKey(y, m)], partial: true },
-      avg: { label: "TB 3 tháng", months: [ymKey(y, m - 3), ymKey(y, m - 2), ymKey(y, m - 1)] },
-    };
-    const basis = BASES[plan.basis] ? plan.basis : "prev";
-    const base = BASES[basis];
-    const div = base.months.length;
-    const inBase = (dateStr) => base.months.includes(dateStr.slice(0, 7));
-    const txById = Object.fromEntries(txs.map((t) => [t.id, t]));
-
-    // --- Lương: tổng lương của tháng gần nhất có nhận lương (tìm lùi tối đa 6 tháng)
-    let salaryAuto = 0, salaryNote = "Chưa có khoản lương nào trong 6 tháng gần đây";
-    for (let k = 0; k < 6; k++) {
-      const key = ymKey(y, m - k);
-      const list = txs.filter((t) => t.type === "income" && !t.refundForTxId && isSalaryCat(t.category) && t.date.slice(0, 7) === key);
-      if (list.length) {
-        salaryAuto = list.reduce((s, t) => s + Number(t.amount), 0);
-        const last = list.map((t) => t.date).sort().pop();
-        salaryNote = `Theo lương nhận ngày ${fmtDate(last)}`;
-        break;
-      }
-    }
-
-    // --- Thu nhập khác (không phải lương, không phải hoàn tiền)
-    const otherAuto = txs
-      .filter((t) => t.type === "income" && !t.refundForTxId && !isSalaryCat(t.category) && !isCredit(t.accountId) && inBase(t.date))
-      .reduce((s, t) => s + Number(t.amount), 0) / div;
-
-    // --- Để dành: mặc định đã lưu, nếu chưa có thì lấy số đã chuyển vào TK tích lũy ở tháng cơ sở
-    const savingsAccIds = new Set(accounts.filter((a) => a.type === "savings").map((a) => a.id));
-    const savingFromHistory = txs
-      .filter((t) => t.type === "transfer" && savingsAccIds.has(t.toAccountId) && inBase(t.date))
-      .reduce((s, t) => s + Number(t.amount), 0) / div;
-    const savingAuto = defaultSaving ?? savingFromHistory;
-    const savingNote = defaultSaving != null ? "Mục tiêu hằng tháng đã lưu" : `Theo số đã chuyển vào TK tích lũy, ${base.label.toLowerCase()}`;
-
-    // --- Thẻ tín dụng: dư nợ đến hạn trong tháng kế hoạch + khoản định kỳ trên thẻ sắp ghi trong kỳ
-    const cards = accounts.filter((a) => a.type === "credit" && a.statementDay && a.dueDay).map((acc) => {
-      let cutoff = null;
-      for (let k = -2; k <= 2 && !cutoff; k++) {
-        const c = new Date(y, m + k, acc.statementDay);
-        if (inPlan(dueDateForCutoff(c, acc))) cutoff = c;
-      }
-      const swipedList = txs.filter((t) => t.accountId === acc.id && (t.type === "expense" || t.type === "income") && inPlan(getCashFlowDate(t, acc)));
-      const swiped = swipedList.reduce((s, t) => s + (t.type === "expense" ? 1 : -1) * Number(t.amount), 0);
-      const upcoming = [];
-      recurring.filter((r) => r.isActive && r.accountId === acc.id).forEach((r) => {
-        for (let n = r.doneCount, guard = 0; guard < 60 && (r.cycleCount === 0 || n < r.cycleCount); n++, guard++) {
-          const od = occurrenceDate(r, acc, n);
-          if (toISODate(od) > planEnd) break;
-          if (inPlan(getCashFlowDate({ date: toISODate(od) }, acc))) {
-            upcoming.push({ key: r.id + "-" + n, name: r.name, date: od, amount: Number(r.amount), tag: r.cycleCount > 0 ? `kỳ ${n + 1}/${r.cycleCount}` : null });
-          }
-        }
-      });
-      const upcomingTotal = upcoming.reduce((s, u) => s + u.amount, 0);
-      const periodStart = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth() - 1, acc.statementDay) : null;
-      const periodEnd = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth(), cutoff.getDate() - 1) : null;
-      const due = cutoff ? dueDateForCutoff(cutoff, acc) : null;
-      return {
-        acc, swiped, swipedCount: swipedList.filter((t) => t.type === "expense").length, upcoming, upcomingTotal,
-        total: Math.max(0, swiped + upcomingTotal), periodStart, periodEnd, due,
-        stillOpen: periodEnd ? toISODate(periodEnd) >= todayStr : false,
-      };
-    }).filter((c) => c.total > 0 || c.upcoming.length);
-
-    // --- Định kỳ ngoài thẻ: các kỳ chưa ghi rơi vào tháng kế hoạch
-    const recs = [];
-    recurring.filter((r) => r.isActive && !isCredit(r.accountId)).forEach((r) => {
-      const acc = accById[r.accountId];
-      const dates = [];
-      for (let n = r.doneCount, guard = 0; guard < 400 && (r.cycleCount === 0 || n < r.cycleCount); n++, guard++) {
-        const od = occurrenceDate(r, acc, n);
-        if (toISODate(od) > planEnd) break;
-        if (toISODate(od) >= planStart) dates.push({ date: od, n });
-      }
-      if (!dates.length) return;
-      const last = dates[dates.length - 1];
-      recs.push({
-        id: r.id, name: r.name, amount: Number(r.amount) * dates.length,
-        sub: `${dates.length > 1 ? dates.length + " lần, " : "Ghi ngày "}${dates.map((d) => fmtDM(d.date)).join(", ")}${acc ? " từ " + acc.name : ""}${r.cycleCount > 0 ? ` · kỳ ${last.n + 1}/${r.cycleCount}` : ""}`,
-      });
-    });
-
-    // --- Chi tiêu theo danh mục ngoài thẻ tín dụng, đã loại khoản định kỳ, đã trừ hoàn tiền
-    const byCat = {};
-    txs.forEach((t) => {
-      if (t.type !== "expense" || t.recurringId || isCredit(t.accountId) || !inBase(t.date)) return;
-      const c = t.category || "Khác";
-      byCat[c] = (byCat[c] || 0) + Number(t.amount);
-    });
-    txs.forEach((t) => {
-      if (t.type !== "income" || !t.refundForTxId || !inBase(t.date)) return;
-      const o = txById[t.refundForTxId];
-      if (!o || o.type !== "expense" || o.recurringId || isCredit(o.accountId)) return;
-      const c = o.category || "Khác";
-      if (byCat[c] != null) byCat[c] = Math.max(0, byCat[c] - Number(t.amount));
-    });
-    const cats = Object.entries(byCat).map(([name, v]) => ({ name, amount: v / div })).filter((c) => c.amount > 0).sort((a, b) => b.amount - a.amount);
-
-    return { BASES, basis, base, salaryAuto, salaryNote, otherAuto, savingAuto, savingNote, cards, recs, cats };
+  const calc = useMemo(
+    () => computePlanCalc({ txs, accounts, recurring, basisKey: plan.basis, defaultSaving, offset: 1 }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [txs, accounts, recurring, plan.basis, defaultSaving, todayStr]);
+    [txs, accounts, recurring, plan.basis, defaultSaving, todayStr]
+  );
+
+  // Lưu bản chốt các dòng kế hoạch, để sang tháng đó so được với thực hiện (số tự động không bị tính lại)
+  const planLines = useMemo(() => buildPlanLines(calc, plan), [calc, plan]);
+  useEffect(() => {
+    if (!loaded) return;
+    const same = JSON.stringify(plan.snapshot?.lines || null) === JSON.stringify(planLines);
+    if (same) return;
+    const t = setTimeout(() => updatePlan({ snapshot: { lines: planLines, savedAt: new Date().toISOString() } }), 1500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, planLines]);
 
   const salary = plan.salary ?? calc.salaryAuto;
   const other = plan.other ?? calc.otherAuto;
@@ -1779,7 +2066,7 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
         </p>
       </div>
 
-      <button type="button" onClick={() => updatePlan({ ...PLAN_EMPTY, basis: plan.basis })} className="sans text-sm w-full rounded-lg"
+      <button type="button" onClick={() => updatePlan({ ...PLAN_EMPTY, basis: plan.basis, snapshot: plan.snapshot })} className="sans text-sm w-full rounded-lg"
         style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
         Khôi phục số tự động
       </button>
@@ -1789,19 +2076,26 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
 
 // Supabase chỉ trả tối đa 1000 dòng mỗi lần gọi. Không chia trang thì khi có hơn 1000 giao dịch,
 // các giao dịch CŨ NHẤT bị bỏ sót và số dư mọi tài khoản bị lệch mà không báo lỗi.
-async function fetchAllRows(table, orderCol, { activeOnly = false, from = null, before = null } = {}) {
+async function fetchAllRows(table, orderCol, { activeOnly = false } = {}) {
   const PAGE = 1000;
   let all = [];
-  for (let from = 0; ; from += PAGE) {
+  let filterDeleted = activeOnly;
+  for (let offset = 0; ; offset += PAGE) {
     let q = supabase.from(table).select("*");
-    if (activeOnly) q = q.eq("is_deleted", false); // xóa mềm: bỏ qua giao dịch đã xóa
-    if (from) q = q.gte(orderCol, from);
-    if (before) q = q.lt(orderCol, before);
+    if (filterDeleted) q = q.eq("is_deleted", false); // xóa mềm: bỏ qua giao dịch đã xóa
     const { data, error } = await q
       .order(orderCol, { ascending: false })
       .order("id", { ascending: true }) // thứ tự cố định để các trang không trùng / sót dòng
-      .range(from, from + PAGE - 1);
-    if (error) { console.error(table, error); return { data: null, error }; } // thiếu 1 trang là số dư sai, nên không dùng dữ liệu dở dang
+      .range(offset, offset + PAGE - 1);
+    if (error) {
+      // Database chưa có cột is_deleted (chưa chạy migration xóa mềm) → tải lại từ đầu, không lọc
+      if (filterDeleted && /is_deleted/.test(error.message || "")) {
+        console.warn("Chưa có cột is_deleted, tải giao dịch không lọc xóa mềm");
+        filterDeleted = false; all = []; offset = -PAGE; continue;
+      }
+      console.error(table, error);
+      return { data: null, error }; // thiếu 1 trang là số dư sai, nên không dùng dữ liệu dở dang
+    }
     all = all.concat(data || []);
     if (!data || data.length < PAGE) return { data: all, error: null };
   }
@@ -1842,6 +2136,9 @@ export default function App() {
   const [tab, setTab] = useState("nhap");
   const [entryType, setEntryType] = useState("expense");
   const [txPeriod, setTxPeriod] = useState("month");
+  const [setScreen, setSetScreen] = useState(null);       // Cài đặt: null = danh mục chính, còn lại = màn con
+  const [accFormOpen, setAccFormOpen] = useState(false);
+  const [recFormOpen, setRecFormOpen] = useState(false);
   // Tab Nhập › Chọn ngày: chỉ nhập 1 ô (ô kia trống) = xem đúng 1 ngày
   const [dateFrom, setDateFrom] = useState(firstDayThisMonth());
   const [dateTo, setDateTo] = useState(todayISO());
@@ -2044,6 +2341,11 @@ useEffect(() => {
     setLoadingData(false);
   });
 }, [session]);
+
+// Rời tab Cài đặt thì lần sau mở lại ở danh mục chính
+useEffect(() => {
+  if (tab !== "caidat") { setSetScreen(null); setAccFormOpen(false); setRecFormOpen(false); }
+}, [tab]);
 
 useEffect(() => {
   if (accounts.length && !form.accountId) {
@@ -2563,6 +2865,7 @@ async function addMember() {
   }
   
 setNewAcc({ name: "", type: "debit", statementDay: 15, dueDay: 5, dueMonthOffset: 1, includeNetWorth: true, openingBalance: "", creditLimit: "" });
+return true;
 }
 
 function startEditAccount(a) {
@@ -2573,7 +2876,7 @@ function startEditAccount(a) {
     includeNetWorth: a.includeNetWorth, openingBalance: String(a.openingBalance || ""), creditLimit: String(a.creditLimit || ""),
   });
   setTab("caidat");
-  setTimeout(() => document.getElementById("add-account-section")?.scrollIntoView({ behavior: "smooth" }), 100);
+  setSetScreen("acc"); setAccFormOpen(true);
 }
 
   async function removeAccount(id) {
@@ -2644,6 +2947,7 @@ if (editingRecurringId) {
 }
 setEditingRecurringId(null);
 setNewRecurring({ name: "", amount: "", category: expenseCats[0] || "", member: members[0] || "", accountId: accounts[0]?.id || "", startDate: todayISO(), repeatValue: 1, repeatUnit: "month", cycleCount: "", principal: "", isInstallment: false, isSplit: false, splitLines: [] });
+return true;
 }
 
 function startEditRecurring(r) {
@@ -2664,7 +2968,7 @@ function startEditRecurring(r) {
     splitLines: (r.splitLines || []).map((l, i) => ({ id: "r" + i + Date.now(), category: l.category, member: l.member || "", amount: String(l.amount) })),
   });
   setTab("caidat");
-  setTimeout(() => document.getElementById("add-recurring-section")?.scrollIntoView({ behavior: "smooth" }), 100);
+  setSetScreen("rec"); setRecFormOpen(true);
 }
 
   async function removeRecurring(id) {
@@ -2748,7 +3052,7 @@ async function toggleRecurringActive(r) {
     setEditingBudgetCat(b.category);
     setNewBudget({ category: b.category, limit: String(b.limit) });
     setTab("caidat");
-    setTimeout(() => document.getElementById("add-budget-section")?.scrollIntoView({ behavior: "smooth" }), 100);
+    setSetScreen("bud");
   }
 
   async function applyParetoBudgets() {
@@ -3436,9 +3740,6 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
           <Wallet size={16} color={COLORS.bg} />
         </div>
         <h1 className="text-xl" style={{ fontWeight: 600 }}>MyMoney</h1>
-        <button onClick={() => supabase.auth.signOut()} className="sans text-xs" style={{ color: COLORS.textMuted }}>
-          Đăng xuất
-        </button>
       </div>
 
       {/* NHAP */}
@@ -3586,7 +3887,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
             { v: "tonghop", l: "Tổng hợp tháng" },
             { v: "doichieu", l: "Đối chiếu sao kê" },
             { v: "xuhuong", l: "Xu hướng" },
-            { v: "kehoach", l: "Kế hoạch tháng sau" },
+            { v: "kehoach", l: "Kế hoạch tháng" },
           ].map((o) => <Chip key={o.v} label={o.l} active={reportView === o.v} onClick={() => setReportView(o.v)} />)}
         </div>
         
@@ -3807,7 +4108,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
           )}
 
 {reportView === "kehoach" && (
-  <CashflowPlanCard txs={txs} accounts={accounts} recurring={recurring} />
+  <CashflowPlanSection txs={txs} accounts={accounts} recurring={recurring} />
 )}
 
 {reportView === "xuhuong" && (
@@ -4141,142 +4442,94 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
 
       {/* CAI DAT */}
       {tab === "caidat" && (
-        <div className="px-5 pt-5 space-y-7">
-          <Section title="Thành viên" accent>
-            <div className="flex flex-wrap gap-2 mb-2">
-              {members.map((m) => <Chip key={m} label={m} onClick={() => renameMember(m)} onRemove={() => removeMember(m)} />)}
+        <div className="px-5 pt-5">
+          {setScreen === null ? (
+            <div className="space-y-5">
+              {[
+                { t: "Danh sách dùng khi nhập", rows: [
+                  { k: "mem", I: Users, n: "Thành viên", sub: members.join(", ") || "Chưa có", c: members.length },
+                  { k: "cat", I: PieChartIcon, n: "Danh mục", sub: `${expenseCats.length} chi tiêu · ${incomeCats.length} thu nhập`, c: expenseCats.length + incomeCats.length },
+                  { k: "ven", I: Landmark, n: "Nhà cung cấp (NCC)", sub: vendors.length ? vendors.slice(0, 3).join(", ") + (vendors.length > 3 ? "…" : "") : "Chưa có", c: vendors.length },
+                ] },
+                { t: "Tiền và kế hoạch", rows: [
+                  { k: "acc", I: Wallet, n: "Tài khoản", sub: accounts.map((a) => a.name).join(", ") || "Chưa có", c: accounts.length },
+                  { k: "bud", I: PiggyBank, n: "Ngân sách tháng", sub: budgets.length ? `Tổng hạn mức ${fmtVND(budgets.reduce((s, b) => s + Number(b.limit || 0), 0))}/tháng` : "Chưa đặt", c: budgets.length },
+                  { k: "rec", I: Repeat, n: "Khoản định kỳ", sub: `${recurring.filter((r) => r.isActive).length} đang chạy`, c: recurring.length },
+                ] },
+                { t: "Sổ sách", rows: [
+                  { k: "close", I: FileText, n: "Chốt số liệu cuối năm", sub: "Ghi số dư 31/12 làm biên bản", c: "" },
+                  { k: "trash", I: Trash2, n: "Giao dịch đã xóa", sub: "Xem và khôi phục", c: "" },
+                ] },
+              ].map((grp) => (
+                <div key={grp.t}>
+                  <p className="sans text-xs mb-1.5" style={{ color: COLORS.textSecondary, fontWeight: 600 }}>{grp.t}</p>
+                  <div className="rounded-xl overflow-hidden" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border }}>
+                    {grp.rows.map((r, i) => (
+                      <button key={r.k} type="button" onClick={() => setSetScreen(r.k)} className="w-full flex items-center gap-3 text-left"
+                        style={{ minHeight: 60, padding: "10px 12px", borderTop: i ? "1px solid " + COLORS.border : "none" }}>
+                        <span className="flex items-center justify-center" style={{ width: 34, height: 34, borderRadius: 9, background: COLORS.surface2, color: COLORS.cream, flexShrink: 0 }}><r.I size={17} /></span>
+                        <span className="flex-1 min-w-0">
+                          <span className="sans text-sm block" style={{ color: COLORS.textPrimary }}>{r.n}</span>
+                          <span className="sans block" style={{ fontSize: 12, color: COLORS.textMuted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.sub}</span>
+                        </span>
+                        <span className="sans text-xs" style={{ color: COLORS.textSecondary }}>{r.c}</span>
+                        <ChevronRight size={16} style={{ color: COLORS.textMuted, flexShrink: 0 }} />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              <div>
+                <p className="sans text-xs mb-1.5" style={{ color: COLORS.textSecondary, fontWeight: 600 }}>Đăng nhập</p>
+                <div className="rounded-xl flex items-center gap-3" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border, minHeight: 60, padding: "10px 12px" }}>
+                  <span className="flex items-center justify-center" style={{ width: 34, height: 34, borderRadius: 9, background: COLORS.surface2, color: COLORS.cream, flexShrink: 0 }}><Settings size={17} /></span>
+                  <span className="flex-1 min-w-0 sans text-sm" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{session?.user?.email || "Đang đăng nhập"}</span>
+                  <button type="button" onClick={() => supabase.auth.signOut()} className="sans text-sm px-2" style={{ minHeight: 40, color: COLORS.expense }}>Đăng xuất</button>
+                </div>
+              </div>
             </div>
-            <div className="flex gap-2">
-              <input placeholder="Thêm thành viên" value={newMemberName} onChange={(e) => setNewMemberName(e.target.value)} />
-              <button onClick={addMember} className="sans px-3 rounded-md" style={{ border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>+</button>
-            </div>
-          </Section>
-
-          <Section title="Danh mục chi tiêu / thu nhập" accent>
+          ) : (
+            <div className="space-y-4">
+              <div>
+                <button type="button" onClick={() => { setSetScreen(null); setAccFormOpen(false); setRecFormOpen(false); }} className="sans text-sm flex items-center gap-1" style={{ minHeight: 44, color: COLORS.cream }}>
+                  <ChevronLeft size={18} /> Cài đặt
+                </button>
+                <h2 className="text-xl" style={{ fontWeight: 600 }}>{SET_SCREENS[setScreen]?.t}</h2>
+                {SET_SCREENS[setScreen]?.d && <p className="sans text-xs mt-1" style={{ color: COLORS.textSecondary, lineHeight: 1.5 }}>{SET_SCREENS[setScreen].d}</p>}
+              </div>
+              <div className="rounded-xl p-4" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border }}>
+              {setScreen === "mem" && (
+                <>
+                  {setRows(members.map((m) => ({ key: m, label: m, onEdit: () => renameMember(m), onRemove: () => removeMember(m) })))}
+                  <div className="flex gap-2 mt-3">
+                    <input placeholder="Thêm thành viên" value={newMemberName} onChange={(e) => setNewMemberName(e.target.value)} />
+                    <button onClick={addMember} className="sans px-4 rounded-md" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream, flexShrink: 0 }}>Thêm</button>
+                  </div>
+                </>
+              )}
+              {setScreen === "cat" && (<>
             <div className="flex gap-2 mb-3">
-              {[{ v: "expense", l: "Chi tiêu" }, { v: "income", l: "Thu nhập" }].map((o) => (
+              {[{ v: "expense", l: `Chi tiêu (${expenseCats.length})` }, { v: "income", l: `Thu nhập (${incomeCats.length})` }].map((o) => (
                 <Chip key={o.v} label={o.l} active={newCatType === o.v} onClick={() => setNewCatType(o.v)} />
               ))}
             </div>
-            <div className="flex flex-wrap gap-2 mb-2">
-              {(newCatType === "income" ? incomeCats : expenseCats).map((c) => (
-                <Chip key={c} label={c} onClick={() => renameCategory(c, newCatType)} onRemove={() => newCatType === "income" ? removeCategory(c, "income") : removeCategory(c, "expense")} />
-              ))}
-            </div>
+            {setRows((newCatType === "income" ? incomeCats : expenseCats).map((c) => ({ key: c, label: c, onEdit: () => renameCategory(c, newCatType), onRemove: () => removeCategory(c, newCatType) })))}
             <div className="flex gap-2">
               <input placeholder={`Thêm danh mục ${newCatType === "income" ? "thu nhập" : "chi tiêu"}`} value={newCatName} onChange={(e) => setNewCatName(e.target.value)} />
-              <button onClick={addCategory} className="sans px-3 rounded-md" style={{ border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>+</button>
+              <button onClick={addCategory} className="sans px-4 rounded-md" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream, flexShrink: 0 }}>Thêm</button>
             </div>
-          </Section>
-
-          <Section title="Nhà cung cấp / nơi mua (NCC)" accent>
-            <div className="flex flex-wrap gap-2 mb-2">
-              {vendors.map((v) => <Chip key={v} label={v} onClick={() => renameVendor(v)} onRemove={() => removeVendor(v)} />)}
-            </div>
-            <div className="flex gap-2">
-              <input placeholder="Thêm NCC" value={newVendorName} onChange={(e) => setNewVendorName(e.target.value)} />
-              <button onClick={addVendor} className="sans px-3 rounded-md" style={{ border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>+</button>
-            </div>
-          </Section>
-
-          <Section title="Chốt số liệu cuối năm" accent>
-            <p className="sans mb-2" style={{ fontSize: 11, color: COLORS.textMuted, lineHeight: 1.5 }}>
-              Ghi lại số dư từng tài khoản tại 31/12 làm biên bản. Vẫn sửa được giao dịch năm đã chốt; nếu sửa, biên bản sẽ báo lệch.
-            </p>
-            <div className="flex gap-2 mb-3">
-              <select value={closingYear} onChange={(e) => setClosingYear(Number(e.target.value))} aria-label="Năm cần chốt" style={{ flex: 1 }}>
-                {[0, 1, 2].map((k) => new Date().getFullYear() - 1 - k).map((y) => <option key={y} value={y}>Năm {y}</option>)}
-              </select>
-              <button onClick={closeYear} disabled={closingBusy} className="sans text-sm rounded-md px-4"
-                style={{ minHeight: 44, background: COLORS.cream, color: COLORS.bg, fontWeight: 600 }}>
-                {closingBusy ? "Đang chốt…" : "Chốt sổ"}
-              </button>
-            </div>
-            {closings === null ? (
-              <button onClick={loadClosings} className="sans text-sm w-full rounded-md"
-                style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
-                Xem biên bản đã chốt
-              </button>
-            ) : closings.length === 0 ? (
-              <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Chưa có biên bản chốt nào.</p>
-            ) : (
-              <div className="space-y-3">
-                {closings.map((c) => {
-                  const ct = new Date(c.created_at);
-                  const changed = c.rows.filter((r) => r.current != null && Math.round(r.current) !== Math.round(r.balance));
-                  return (
-                    <div key={c.id} className="rounded-lg p-3" style={{ background: COLORS.surface2, border: "1px solid " + (changed.length ? COLORS.warn : COLORS.border) }}>
-                      <div className="flex justify-between items-baseline mb-1">
-                        <p className="sans text-sm" style={{ color: COLORS.cream, fontWeight: 600 }}>Số dư tại {fmtDate(c.period_end)}</p>
-                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>chốt {String(ct.getDate()).padStart(2, "0")}/{String(ct.getMonth() + 1).padStart(2, "0")}/{ct.getFullYear()}</p>
-                      </div>
-                      {changed.length > 0 && (
-                        <p className="sans mb-1" style={{ fontSize: 11, color: COLORS.warn }}>
-                          {changed.length} tài khoản đã thay đổi sau khi chốt (có giao dịch năm này được sửa). Bấm "Chốt sổ" lại nếu muốn cập nhật.
-                        </p>
-                      )}
-                      {c.rows.map((r) => {
-                        const diff = r.current != null ? Math.round(r.current) - Math.round(r.balance) : 0;
-                        return (
-                          <div key={r.account_id} className="flex justify-between gap-2 py-1 sans text-xs" style={{ borderTop: "1px dashed " + COLORS.border }}>
-                            <span style={{ color: COLORS.textSecondary }}>{r.account_name}</span>
-                            <span className="mono" style={{ color: COLORS.textPrimary, textAlign: "right" }}>
-                              {fmtVND(r.balance)}
-                              {diff !== 0 && <span style={{ display: "block", color: COLORS.warn, fontSize: 11 }}>nay: {fmtVND(r.current)} ({diff > 0 ? "+" : ""}{fmtVND(diff)})</span>}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </Section>
-
-          <Section title="Giao dịch đã xóa" accent>
-            {trash === null ? (
-              <button onClick={loadTrash} disabled={trashLoading} className="sans text-sm w-full rounded-md"
-                style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
-                {trashLoading ? "Đang tải…" : "Xem giao dịch đã xóa"}
-              </button>
-            ) : trash.length === 0 ? (
-              <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có giao dịch nào đã xóa.</p>
-            ) : (
-              <div className="space-y-1">
-                <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>Giao dịch đã xóa không tính vào số dư. Khôi phục để tính lại.</p>
-                {trash.map((g) => {
-                  const first = g.rows[0];
-                  const total = g.rows.reduce((s, r) => s + Number(r.amount), 0);
-                  const sign = first.type === "income" ? "+" : first.type === "expense" ? "-" : "";
-                  const color = first.type === "income" ? COLORS.accent : first.type === "expense" ? COLORS.expense : COLORS.textSecondary;
-                  const desc = first.note || first.vendor || first.category || (first.type === "transfer" ? "Chuyển khoản" : "—");
-                  const acc = accounts.find((a) => a.id === first.account_id);
-                  const dt = new Date(first.deleted_at);
-                  return (
-                    <div key={g.key} className="flex items-center gap-2 py-2" style={{ borderBottom: "1px dashed " + COLORS.border }}>
-                      <div className="flex-1 min-w-0">
-                        <p className="sans text-sm" style={{ color: COLORS.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {fmtDate(first.date)} · {desc}{g.rows.length > 1 ? ` · ${g.rows.length} khoản` : ""}
-                        </p>
-                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>
-                          {acc?.name || "—"} · xóa lúc {String(dt.getDate()).padStart(2, "0")}/{String(dt.getMonth() + 1).padStart(2, "0")} {String(dt.getHours()).padStart(2, "0")}:{String(dt.getMinutes()).padStart(2, "0")}
-                        </p>
-                      </div>
-                      <span className="mono text-sm" style={{ color, flexShrink: 0 }}>{sign}{fmtVND(total)}</span>
-                      <button onClick={() => restoreTrashGroup(g)} className="sans text-xs rounded-md px-3"
-                        style={{ minHeight: 36, border: "1px solid " + COLORS.accent, color: COLORS.accent, flexShrink: 0 }}>
-                        Khôi phục
-                      </button>
-                    </div>
-                  );
-                })}
-                <button onClick={loadTrash} className="sans text-xs w-full mt-1" style={{ minHeight: 36, color: COLORS.textMuted }}>Tải lại</button>
-              </div>
-            )}
-          </Section>
-
-          <Section title="Thêm tài khoản mới" id="add-account-section" accent>
+          </>)}
+              {setScreen === "ven" && (
+                <>
+                  {setRows(vendors.map((v) => ({ key: v, label: v, onEdit: () => renameVendor(v), onRemove: () => removeVendor(v) })))}
+                  <div className="flex gap-2 mt-3">
+                    <input placeholder="Thêm NCC" value={newVendorName} onChange={(e) => setNewVendorName(e.target.value)} />
+                    <button onClick={addVendor} className="sans px-4 rounded-md" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream, flexShrink: 0 }}>Thêm</button>
+                  </div>
+                </>
+              )}
+              {setScreen === "acc" && (accFormOpen || editingAccId ? (<>
+                <p className="sans text-sm mb-3" style={{ fontWeight: 600 }}>{editingAccId ? "Sửa tài khoản" : "Thêm tài khoản"}</p>
             <div className="space-y-2">
               <input placeholder="Tên tài khoản" value={newAcc.name} onChange={(e) => setNewAcc({ ...newAcc, name: e.target.value })} />
               <select value={newAcc.type} onChange={(e) => setNewAcc({ ...newAcc, type: e.target.value })}>
@@ -4304,18 +4557,43 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                 Tính vào tổng tài sản
               </label>
               <div><label className="lbl">Số dư đầu kỳ</label><AmountInput value={newAcc.openingBalance} onChange={(v) => setNewAcc({ ...newAcc, openingBalance: v })} /></div>
-              <button onClick={saveAccount} className="w-full py-2.5 rounded-md sans text-sm" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream }}>
+              <button onClick={async () => { if (await saveAccount()) setAccFormOpen(false); }} className="w-full py-2.5 rounded-md sans text-sm" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream }}>
                   {editingAccId ? "Cập nhật tài khoản" : "+ Thêm tài khoản"}
                 </button>
-                {editingAccId && (
-                  <button onClick={() => { setEditingAccId(null); setNewAcc({ name: "", type: "debit", statementDay: 15, dueDay: 5, includeNetWorth: true, openingBalance: "", creditLimit: "" }); }} className="w-full py-2 rounded-md sans text-xs" style={{ border: "1px solid " + COLORS.border, color: COLORS.textMuted }}>
-                  Hủy sửa
+                {(
+                  <button onClick={() => { setAccFormOpen(false); setEditingAccId(null); setNewAcc({ name: "", type: "debit", statementDay: 15, dueDay: 5, includeNetWorth: true, openingBalance: "", creditLimit: "" }); }} className="w-full py-2 rounded-md sans text-xs" style={{ border: "1px solid " + COLORS.border, color: COLORS.textMuted }}>
+                  Hủy
                 </button>
                 )}
             </div>
-          </Section>
-
-          <Section title="Thêm ngân sách theo danh mục" id="add-budget-section" accent>
+          </>) : (
+                <>
+                  {accounts.map((a, i) => (
+                    <div key={a.id} className="flex items-center gap-3" style={{ minHeight: 52, padding: "8px 0", borderTop: i ? "1px dashed " + COLORS.border : "none" }}>
+                      <div className="flex-1 min-w-0">
+                        <p className="sans text-sm">{a.name}</p>
+                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>{ACCOUNT_TYPES.find((t) => t.value === a.type)?.label || a.type} · đầu kỳ {fmtVND(a.openingBalance || 0)}</p>
+                      </div>
+                      <span className="mono text-sm" style={{ textAlign: "right" }}>{fmtVND(balances[a.id] || 0)}</span>
+                      <button type="button" onClick={() => startEditAccount(a)} className="sans text-xs px-2" style={{ minHeight: 36, color: COLORS.textSecondary }}>Sửa</button>
+                    </div>
+                  ))}
+                  <button type="button" onClick={() => { setEditingAccId(null); setNewAcc({ name: "", type: "debit", statementDay: 15, dueDay: 5, dueMonthOffset: 1, includeNetWorth: true, openingBalance: "", creditLimit: "" }); setAccFormOpen(true); }}
+                    className="w-full mt-3 rounded-md sans text-sm" style={{ minHeight: 44, border: "1px solid " + COLORS.cream, color: COLORS.cream }}>+ Thêm tài khoản</button>
+                </>
+              ))}
+              {setScreen === "bud" && (
+                <>
+                  {budgets.map((b, i) => (
+                    <div key={b.category} className="flex items-center gap-3" style={{ minHeight: 48, padding: "6px 0", borderTop: i ? "1px dashed " + COLORS.border : "none" }}>
+                      <span className="flex-1 min-w-0 sans text-sm">{b.category}</span>
+                      <span className="mono text-sm">{fmtVND(b.limit)}/tháng</span>
+                      <button type="button" onClick={() => startEditBudget(b)} className="sans text-xs px-2" style={{ minHeight: 36, color: COLORS.textSecondary }}>Sửa</button>
+                      <button type="button" onClick={() => removeBudget(b.category)} className="sans text-xs px-2" style={{ minHeight: 36, color: COLORS.expense }}>Xóa</button>
+                    </div>
+                  ))}
+                  {!budgets.length && <p className="sans text-xs mb-2" style={{ color: COLORS.textMuted }}>Chưa đặt ngân sách nào.</p>}
+                  <div className="mt-3">
             <div className="flex gap-2">
               <select value={newBudget.category} onChange={(e) => setNewBudget({ ...newBudget, category: e.target.value })} style={{ flex: 1 }}>
                 {expenseCats.map((c) => <option key={c} value={c}>{c}</option>)}
@@ -4323,9 +4601,11 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               <div style={{ width: 140 }}><AmountInput value={newBudget.limit} onChange={(v) => setNewBudget({ ...newBudget, limit: v })} placeholder="Hạn mức" /></div>
               <button onClick={saveBudget} className="sans px-3 rounded-md" style={{ border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>+</button>
             </div>
-          </Section>
-
-          <Section title="Thêm khoản định kỳ" id="add-recurring-section" accent>
+          </div>
+                </>
+              )}
+              {setScreen === "rec" && (recFormOpen || editingRecurringId ? (<>
+                <p className="sans text-sm mb-3" style={{ fontWeight: 600 }}>{editingRecurringId ? "Sửa khoản định kỳ" : "Thêm khoản định kỳ"}</p>
             <div className="space-y-2">
               <input placeholder="Tên khoản định kỳ (VD: Trả góp xe)" value={newRecurring.name} onChange={(e) => setNewRecurring({ ...newRecurring, name: e.target.value })} />
 
@@ -4436,23 +4716,137 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               {newRecurring.isInstallment && newRecurring.principal && Number(newRecurring.cycleCount) > 0 && (
                 <p className="sans text-xs" style={{ color: COLORS.textSecondary }}>→ Mỗi kỳ: {fmtVND(Number(newRecurring.principal) / Number(newRecurring.cycleCount))}</p>
               )}
-              <button onClick={saveRecurring} className="w-full py-2.5 rounded-md sans text-sm" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream }}>
+              <button onClick={async () => { if (await saveRecurring()) setRecFormOpen(false); }} className="w-full py-2.5 rounded-md sans text-sm" style={{ border: "1px solid " + COLORS.cream, color: COLORS.cream }}>
                 {editingRecurringId ? "Cập nhật khoản định kỳ" : "+ Thêm khoản định kỳ"}
               </button>
-              {editingRecurringId && (
+              {(
                 <button
                   onClick={() => {
+                    setRecFormOpen(false);
                     setEditingRecurringId(null);
                     setNewRecurring({ name: "", amount: "", category: expenseCats[0] || "", member: members[0] || "", accountId: accounts[0]?.id || "", startDate: todayISO(), repeatValue: 1, repeatUnit: "month", cycleCount: "", principal: "", isInstallment: false, isSplit: false, splitLines: [] });
                   }}
                   className="w-full py-2 rounded-md sans text-xs"
                   style={{ border: "1px solid " + COLORS.border, color: COLORS.textMuted }}
                 >
-                  Hủy sửa
+                  Hủy
                 </button>
               )}
             </div>
-          </Section>
+          </>) : (
+                <>
+                  {recurring.map((r, i) => (
+                    <div key={r.id} className="flex items-center gap-3" style={{ minHeight: 52, padding: "8px 0", borderTop: i ? "1px dashed " + COLORS.border : "none", opacity: r.isActive ? 1 : 0.55 }}>
+                      <div className="flex-1 min-w-0">
+                        <p className="sans text-sm">{r.name}</p>
+                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>{accById(r.accountId)?.name || "—"}{r.splitLines ? ` · gộp ${r.splitLines.length} khoản` : ""}{r.cycleCount > 0 ? ` · kỳ ${r.doneCount}/${r.cycleCount}` : ""}{r.isActive ? "" : " · đã tắt"}</p>
+                      </div>
+                      <span className="mono text-sm">{fmtVND(r.amount)}</span>
+                      <button type="button" onClick={() => startEditRecurring(r)} className="sans text-xs px-2" style={{ minHeight: 36, color: COLORS.textSecondary }}>Sửa</button>
+                    </div>
+                  ))}
+                  {!recurring.length && <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Chưa có khoản định kỳ nào.</p>}
+                  <button type="button" onClick={() => setRecFormOpen(true)} className="w-full mt-3 rounded-md sans text-sm" style={{ minHeight: 44, border: "1px solid " + COLORS.cream, color: COLORS.cream }}>+ Thêm khoản định kỳ</button>
+                </>
+              ))}
+              {setScreen === "close" && (<>
+            <p className="sans mb-2" style={{ fontSize: 11, color: COLORS.textMuted, lineHeight: 1.5 }}>
+              Ghi lại số dư từng tài khoản tại 31/12 làm biên bản. Vẫn sửa được giao dịch năm đã chốt; nếu sửa, biên bản sẽ báo lệch.
+            </p>
+            <div className="flex gap-2 mb-3">
+              <select value={closingYear} onChange={(e) => setClosingYear(Number(e.target.value))} aria-label="Năm cần chốt" style={{ flex: 1 }}>
+                {[0, 1, 2].map((k) => new Date().getFullYear() - 1 - k).map((y) => <option key={y} value={y}>Năm {y}</option>)}
+              </select>
+              <button onClick={closeYear} disabled={closingBusy} className="sans text-sm rounded-md px-4"
+                style={{ minHeight: 44, background: COLORS.cream, color: COLORS.bg, fontWeight: 600 }}>
+                {closingBusy ? "Đang chốt…" : "Chốt sổ"}
+              </button>
+            </div>
+            {closings === null ? (
+              <button onClick={loadClosings} className="sans text-sm w-full rounded-md"
+                style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
+                Xem biên bản đã chốt
+              </button>
+            ) : closings.length === 0 ? (
+              <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Chưa có biên bản chốt nào.</p>
+            ) : (
+              <div className="space-y-3">
+                {closings.map((c) => {
+                  const ct = new Date(c.created_at);
+                  const changed = c.rows.filter((r) => r.current != null && Math.round(r.current) !== Math.round(r.balance));
+                  return (
+                    <div key={c.id} className="rounded-lg p-3" style={{ background: COLORS.surface2, border: "1px solid " + (changed.length ? COLORS.warn : COLORS.border) }}>
+                      <div className="flex justify-between items-baseline mb-1">
+                        <p className="sans text-sm" style={{ color: COLORS.cream, fontWeight: 600 }}>Số dư tại {fmtDate(c.period_end)}</p>
+                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>chốt {String(ct.getDate()).padStart(2, "0")}/{String(ct.getMonth() + 1).padStart(2, "0")}/{ct.getFullYear()}</p>
+                      </div>
+                      {changed.length > 0 && (
+                        <p className="sans mb-1" style={{ fontSize: 11, color: COLORS.warn }}>
+                          {changed.length} tài khoản đã thay đổi sau khi chốt (có giao dịch năm này được sửa). Bấm "Chốt sổ" lại nếu muốn cập nhật.
+                        </p>
+                      )}
+                      {c.rows.map((r) => {
+                        const diff = r.current != null ? Math.round(r.current) - Math.round(r.balance) : 0;
+                        return (
+                          <div key={r.account_id} className="flex justify-between gap-2 py-1 sans text-xs" style={{ borderTop: "1px dashed " + COLORS.border }}>
+                            <span style={{ color: COLORS.textSecondary }}>{r.account_name}</span>
+                            <span className="mono" style={{ color: COLORS.textPrimary, textAlign: "right" }}>
+                              {fmtVND(r.balance)}
+                              {diff !== 0 && <span style={{ display: "block", color: COLORS.warn, fontSize: 11 }}>nay: {fmtVND(r.current)} ({diff > 0 ? "+" : ""}{fmtVND(diff)})</span>}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>)}
+              {setScreen === "trash" && (<>
+            {trash === null ? (
+              <button onClick={loadTrash} disabled={trashLoading} className="sans text-sm w-full rounded-md"
+                style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
+                {trashLoading ? "Đang tải…" : "Xem giao dịch đã xóa"}
+              </button>
+            ) : trash.length === 0 ? (
+              <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có giao dịch nào đã xóa.</p>
+            ) : (
+              <div className="space-y-1">
+                <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>Giao dịch đã xóa không tính vào số dư. Khôi phục để tính lại.</p>
+                {trash.map((g) => {
+                  const first = g.rows[0];
+                  const total = g.rows.reduce((s, r) => s + Number(r.amount), 0);
+                  const sign = first.type === "income" ? "+" : first.type === "expense" ? "-" : "";
+                  const color = first.type === "income" ? COLORS.accent : first.type === "expense" ? COLORS.expense : COLORS.textSecondary;
+                  const desc = first.note || first.vendor || first.category || (first.type === "transfer" ? "Chuyển khoản" : "—");
+                  const acc = accounts.find((a) => a.id === first.account_id);
+                  const dt = new Date(first.deleted_at);
+                  return (
+                    <div key={g.key} className="flex items-center gap-2 py-2" style={{ borderBottom: "1px dashed " + COLORS.border }}>
+                      <div className="flex-1 min-w-0">
+                        <p className="sans text-sm" style={{ color: COLORS.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {fmtDate(first.date)} · {desc}{g.rows.length > 1 ? ` · ${g.rows.length} khoản` : ""}
+                        </p>
+                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>
+                          {acc?.name || "—"} · xóa lúc {String(dt.getDate()).padStart(2, "0")}/{String(dt.getMonth() + 1).padStart(2, "0")} {String(dt.getHours()).padStart(2, "0")}:{String(dt.getMinutes()).padStart(2, "0")}
+                        </p>
+                      </div>
+                      <span className="mono text-sm" style={{ color, flexShrink: 0 }}>{sign}{fmtVND(total)}</span>
+                      <button onClick={() => restoreTrashGroup(g)} className="sans text-xs rounded-md px-3"
+                        style={{ minHeight: 36, border: "1px solid " + COLORS.accent, color: COLORS.accent, flexShrink: 0 }}>
+                        Khôi phục
+                      </button>
+                    </div>
+                  );
+                })}
+                <button onClick={loadTrash} className="sans text-xs w-full mt-1" style={{ minHeight: 36, color: COLORS.textMuted }}>Tải lại</button>
+              </div>
+            )}
+          </>)}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -4569,7 +4963,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
                       <label className="lbl" style={{ marginBottom: 0 }}>Chọn NCC có sẵn</label>
-                      <button onClick={() => { setEntryOpen(false); setTab("caidat"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
+                      <button onClick={() => { setEntryOpen(false); setTab("caidat"); setSetScreen("ven"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
                     </div>
                     <div className="chip-row flex gap-2" style={{ overflowX: "auto", paddingBottom: 2 }}>
                       {vendors.map((v) => (
@@ -4737,7 +5131,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
                       <label className="lbl" style={{ marginBottom: 0 }}>Danh mục</label>
-                      <button onClick={() => { setEntryOpen(false); setTab("caidat"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
+                      <button onClick={() => { setEntryOpen(false); setTab("caidat"); setSetScreen("cat"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
                     </div>
                     <div className="chip-row flex gap-2" style={{ overflowX: "auto", paddingBottom: 2 }}>
                       {(entryType === "income" ? incomeCats : expenseCats).map((c) => (
@@ -4750,7 +5144,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
                         <label className="lbl" style={{ marginBottom: 0 }}>Nhà cung cấp / nơi mua</label>
-                        <button onClick={() => { setEntryOpen(false); setTab("caidat"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
+                        <button onClick={() => { setEntryOpen(false); setTab("caidat"); setSetScreen("ven"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
                       </div>
                       <div className="chip-row flex gap-2" style={{ overflowX: "auto", paddingBottom: 2 }}>
                         {vendors.map((v) => (
@@ -4817,7 +5211,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                         <div className="mt-2">
                           <div className="flex items-center justify-between mb-1.5">
                             <label className="lbl" style={{ marginBottom: 0 }}>Nhà cung cấp / nơi mua</label>
-                            <button onClick={() => { setEntryOpen(false); setTab("caidat"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
+                            <button onClick={() => { setEntryOpen(false); setTab("caidat"); setSetScreen("ven"); }} className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>+ Thêm mới trong Cài đặt</button>
                           </div>
                           <div className="chip-row flex gap-2" style={{ overflowX: "auto", paddingBottom: 2 }}>
                             {vendors.map((v) => (
