@@ -1383,7 +1383,7 @@ function SplitGroupRow({ group, onEditTx, onEditGroup, refundMap }) {
 // ===================== KẾ HOẠCH DÒNG TIỀN THÁNG SAU =====================
 // Dữ liệu tuỳ chỉnh lưu ở bảng cashflow_plans: mỗi tháng kế hoạch một dòng (month = "YYYY-MM"),
 // thêm một dòng month = "default" để nhớ số tiền để dành mặc định cho các tháng sau.
-const PLAN_EMPTY = { basis: "prev", salary: null, other: null, saving: null, offCats: {}, offRecs: {}, extraInc: [], extraExp: [] };
+const PLAN_EMPTY = { basis: "prev", salary: null, other: null, saving: null, offCats: {}, offRecs: {}, catAmt: {}, catNote: {}, extraInc: [], extraExp: [] };
 const isSalaryCat = (c) => /lương|luong|salary/i.test(c || "");
 const ymKey = (y, m) => { const d = new Date(y, m, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
 const fmtDM = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
@@ -1555,8 +1555,11 @@ function buildPlanLines(calc, plan) {
   calc.cards.forEach((c) => L.push({ g: "the", key: c.acc.id, n: c.acc.name, sub: c.periodStart ? `Sao kê ${fmtDM(c.periodStart)} – ${fmtDM(c.periodEnd)} · hạn ${fmtDM(c.due)}` : "", p: Math.round(c.total), due: c.due ? c.due.getDate() : null }));
   L.push({ g: "dd", key: "saving", n: "Chuyển vào TK tích lũy", p: Math.round(plan.saving ?? calc.savingAuto) });
   calc.recs.filter((r) => !plan.offRecs?.[r.id]).forEach((r) => L.push({ g: "dk", key: r.id, n: r.name, sub: r.sub, p: Math.round(r.amount), due: r.day }));
-  calc.cats.filter((c) => !plan.offCats?.[c.name]).forEach((c) => L.push({ g: "dm", key: c.name, n: c.name, p: Math.round(c.amount) }));
-  (plan.extraExp || []).forEach((r) => L.push({ g: "dm", key: "x:" + r.id, n: r.name || "Khoản chi thêm", p: Math.round(Number(r.amount) || 0), manual: true }));
+  calc.cats.filter((c) => !plan.offCats?.[c.name]).forEach((c) => {
+    const fixed = plan.catAmt?.[c.name];
+    L.push({ g: "dm", key: c.name, n: c.name, p: Math.round(fixed ?? c.amount), note: plan.catNote?.[c.name] || "", sub: fixed != null ? "Đã chốt tay" : "" });
+  });
+  (plan.extraExp || []).forEach((r) => L.push({ g: "dm", key: "x:" + r.id, n: r.name || "Khoản chi thêm", p: Math.round(Number(r.amount) || 0), note: r.note || "", manual: true }));
   return L.filter((l) => l.p > 0 || l.g === "thu");
 }
 
@@ -1665,7 +1668,14 @@ function PlanVsActual({ txs, accounts, recurring, offset }) {
     const thuA = tot(isThu, "a"), chiA = tot((l) => !isThu(l), "a");
     const past = day >= days;
     const forecast = lines.reduce((s, l) => { const v = l.a == null ? l.p : past ? l.a : Math.max(l.a, l.p); return s + (isThu(l) ? v : -v); }, 0);
-    return { J, flags: J.filter((x) => x.j.flag), thuP, chiP, thuA, chiA, forecast, past, fromSnapshot, savedAt: plan.snapshot?.savedAt };
+    // Quẹt thẻ tín dụng trong tháng (đã trừ hoàn tiền về thẻ): chỉ để xem, không cộng vào dòng tiền tháng này
+    const swiped = accounts.filter((a) => a.type === "credit").map((a) => {
+      const list = inM.filter((t) => t.accountId === a.id && t.type === "expense");
+      const back = sum(inM.filter((t) => t.accountId === a.id && t.type === "income" && t.refundForTxId));
+      const dues = [...new Set(list.map((t) => toISODate(getCashFlowDate(t, a))))].sort();
+      return { id: a.id, n: a.name, cnt: list.length, a: Math.max(0, sum(list) - back), dues };
+    }).filter((c) => c.cnt > 0);
+    return { J, flags: J.filter((x) => x.j.flag), thuP, chiP, thuA, chiA, forecast, past, fromSnapshot, savedAt: plan.snapshot?.savedAt, swiped };
   }, [loaded, row, def, txs, accounts, recurring, offset, start, end, day, days]);
 
   if (!view) return <p className="sans text-xs" style={{ color: COLORS.textSecondary }}>Đang tải kế hoạch…</p>;
@@ -1709,6 +1719,7 @@ function PlanVsActual({ txs, accounts, recurring, offset }) {
               <div className="min-w-0">
                 <p className="sans text-sm" style={{ fontWeight: 600 }}>{l.n}</p>
                 <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>{j.r}</p>
+                {l.note && <p className="sans" style={{ fontSize: 11, color: COLORS.cream }}>Ghi chú: {l.note}</p>}
               </div>
               <PlanStatus j={j} />
             </div>
@@ -1732,6 +1743,7 @@ function PlanVsActual({ txs, accounts, recurring, offset }) {
                       <div className="min-w-0">
                         <p className="sans text-sm">{l.n}</p>
                         {l.sub && <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>{l.sub}</p>}
+                        {l.note && <p className="sans" style={{ fontSize: 11, color: COLORS.cream }}>Ghi chú: {l.note}</p>}
                       </div>
                       <PlanStatus j={j} />
                     </div>
@@ -1753,6 +1765,29 @@ function PlanVsActual({ txs, accounts, recurring, offset }) {
         })}
         {!view.past && <p className="sans pt-2" style={{ fontSize: 11, color: COLORS.textSecondary }}>Vạch dọc trên thanh chi tiêu là mức “đúng nhịp” theo số ngày đã qua trong tháng.</p>}
       </div>
+
+      {view.swiped.length > 0 && (
+        <div className="rounded-xl p-4 space-y-2" style={{ background: COLORS.surface, border: "1px dashed " + COLORS.border }}>
+          <div className="flex justify-between items-baseline">
+            <p className="sans text-sm" style={{ fontWeight: 600 }}>{view.past ? "Quẹt thẻ trong tháng" : "Đã quẹt thẻ tháng này"}</p>
+            <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>chỉ để xem</p>
+          </div>
+          {view.swiped.map((c) => (
+            <div key={c.id} className="flex justify-between items-start gap-2">
+              <div className="min-w-0">
+                <p className="sans text-sm">{c.n}</p>
+                <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>
+                  {c.cnt} giao dịch · sẽ trả ngày {c.dues.map((d) => fmtDate(d).slice(0, 5)).join(", ")}
+                </p>
+              </div>
+              <span className="mono text-sm">{fmtVND(c.a)}</span>
+            </div>
+          ))}
+          <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted, lineHeight: 1.5 }}>
+            Không cộng vào các số ở trên: tiền chỉ ra khỏi tài khoản khi trả thẻ, nên khoản này được tính vào kế hoạch tháng trả.
+          </p>
+        </div>
+      )}
     </div>
   );
 }
@@ -1881,7 +1916,8 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
   const extraExpTotal = plan.extraExp.reduce((s, r) => s + (Number(r.amount) || 0), 0);
   const cardsTotal = calc.cards.reduce((s, c) => s + c.total, 0);
   const recsTotal = calc.recs.filter((r) => !plan.offRecs[r.id]).reduce((s, r) => s + r.amount, 0);
-  const catsTotal = calc.cats.filter((c) => !plan.offCats[c.name]).reduce((s, c) => s + c.amount, 0);
+  const catAmtOf = (c) => plan.catAmt?.[c.name] ?? c.amount;
+  const catsTotal = calc.cats.filter((c) => !plan.offCats[c.name]).reduce((s, c) => s + catAmtOf(c), 0);
   const thu = salary + other + extraIncTotal;
   const chi = cardsTotal + saving + recsTotal + catsTotal + extraExpTotal;
   const net = thu - chi;
@@ -1895,7 +1931,8 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
   function removeExtra(kind, id) { updatePlan({ [kind]: plan[kind].filter((r) => r.id !== id) }); }
 
   const extraRows = (kind, placeholder) => plan[kind].map((r) => (
-    <div key={r.id} className="flex items-center gap-2 py-2" style={{ borderBottom: "1px dashed " + COLORS.border }}>
+    <div key={r.id} style={{ borderBottom: "1px dashed " + COLORS.border }}>
+    <div className="flex items-center gap-2 py-2">
       <input value={r.name} onChange={(e) => editExtra(kind, r.id, { name: e.target.value })} placeholder={placeholder} style={{ flex: 1, minWidth: 0 }} />
       <div style={{ width: 120, flexShrink: 0 }}>
         <AmountInput value={r.amount} onChange={(v) => editExtra(kind, r.id, { amount: v })} align="right" />
@@ -1904,6 +1941,11 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
         style={{ width: 32, height: 32, flexShrink: 0, borderRadius: 8, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
         <X size={14} />
       </button>
+    </div>
+    {kind === "extraExp" && (
+      <input value={r.note || ""} onChange={(e) => editExtra(kind, r.id, { note: e.target.value })} placeholder="Ghi chú"
+        aria-label="Ghi chú khoản chi" className="mb-2" style={{ fontSize: 14, padding: "7px 10px" }} />
+    )}
     </div>
   ));
 
@@ -2051,12 +2093,34 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
         {calc.cats.length === 0 && <p className="sans text-xs py-2" style={{ color: COLORS.textSecondary }}>Không có chi tiêu ngoài thẻ trong {calc.base.label.toLowerCase()}.</p>}
         {calc.cats.map((c) => {
           const on = !plan.offCats[c.name];
+          const fixed = plan.catAmt?.[c.name];
+          const note = plan.catNote?.[c.name] || "";
           return (
-            <label key={c.name} className="block">
-              <PlanLine name={c.name} sub={on ? `Theo ${calc.base.label.toLowerCase()}` : "Không tính vào kế hoạch"} amount={c.amount} muted={!on} strike={!on}>
-                <input type="checkbox" checked={on} onChange={() => updatePlan({ offCats: { ...plan.offCats, [c.name]: on } })} style={{ width: 18, height: 18, accentColor: COLORS.accent, flexShrink: 0 }} />
-              </PlanLine>
-            </label>
+            <div key={c.name} style={{ borderBottom: "1px dashed " + COLORS.border }}>
+              <div className="flex items-center gap-2 py-2.5" style={{ minHeight: 44 }}>
+                <input type="checkbox" checked={on} aria-label={"Tính " + c.name + " vào kế hoạch"}
+                  onChange={() => updatePlan({ offCats: { ...plan.offCats, [c.name]: on } })}
+                  style={{ width: 18, height: 18, accentColor: COLORS.accent, flexShrink: 0 }} />
+                <div className="flex-1 min-w-0">
+                  <p className="sans text-sm" style={{ color: on ? COLORS.textPrimary : COLORS.textSecondary }}>{c.name}</p>
+                  <p className="sans" style={{ fontSize: 11, color: COLORS.textSecondary }}>
+                    {!on ? "Không tính vào kế hoạch" : fixed != null ? `Đã chốt tay · tự động ${Math.round(c.amount).toLocaleString("vi-VN")}` : `Theo ${calc.base.label.toLowerCase()}`}
+                  </p>
+                </div>
+                {on ? (
+                  <PlanAmountCell value={Math.round(fixed ?? c.amount)} edited={fixed != null}
+                    onReset={() => { const next = { ...(plan.catAmt || {}) }; delete next[c.name]; updatePlan({ catAmt: next }); }}
+                    onChange={(v) => updatePlan({ catAmt: { ...(plan.catAmt || {}), [c.name]: Number(v) || 0 } })} />
+                ) : (
+                  <span className="mono text-sm" style={{ color: COLORS.textSecondary, textDecoration: "line-through", flexShrink: 0 }}>{Math.round(c.amount).toLocaleString("vi-VN")}</span>
+                )}
+              </div>
+              {on && (
+                <input value={note} onChange={(e) => updatePlan({ catNote: { ...(plan.catNote || {}), [c.name]: e.target.value } })}
+                  placeholder="Ghi chú (VD: tháng này có tiệc cưới)" aria-label={"Ghi chú cho " + c.name}
+                  className="mb-2.5" style={{ fontSize: 14, padding: "7px 10px" }} />
+              )}
+            </div>
           );
         })}
         {extraRows("extraExp", "Tên khoản chi")}
@@ -2066,7 +2130,7 @@ function CashflowPlanCard({ txs, accounts, recurring }) {
         </p>
       </div>
 
-      <button type="button" onClick={() => updatePlan({ ...PLAN_EMPTY, basis: plan.basis, snapshot: plan.snapshot })} className="sans text-sm w-full rounded-lg"
+      <button type="button" onClick={() => updatePlan({ ...PLAN_EMPTY, basis: plan.basis, snapshot: plan.snapshot, catNote: plan.catNote || {} })} className="sans text-sm w-full rounded-lg"
         style={{ minHeight: 44, border: "1px solid " + COLORS.border, color: COLORS.textSecondary }}>
         Khôi phục số tự động
       </button>
@@ -2136,6 +2200,7 @@ export default function App() {
   const [tab, setTab] = useState("nhap");
   const [entryType, setEntryType] = useState("expense");
   const [txPeriod, setTxPeriod] = useState("month");
+  const [budgetView, setBudgetView] = useState("hanmuc"); // tab Ngân sách: "hanmuc" | "kehoach"
   const [setScreen, setSetScreen] = useState(null);       // Cài đặt: null = danh mục chính, còn lại = màn con
   const [accFormOpen, setAccFormOpen] = useState(false);
   const [recFormOpen, setRecFormOpen] = useState(false);
@@ -3887,7 +3952,6 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
             { v: "tonghop", l: "Tổng hợp tháng" },
             { v: "doichieu", l: "Đối chiếu sao kê" },
             { v: "xuhuong", l: "Xu hướng" },
-            { v: "kehoach", l: "Kế hoạch tháng" },
           ].map((o) => <Chip key={o.v} label={o.l} active={reportView === o.v} onClick={() => setReportView(o.v)} />)}
         </div>
         
@@ -4107,10 +4171,6 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
             </div>
           )}
 
-{reportView === "kehoach" && (
-  <CashflowPlanSection txs={txs} accounts={accounts} recurring={recurring} />
-)}
-
 {reportView === "xuhuong" && (
   <div className="space-y-4">
         {[
@@ -4291,7 +4351,18 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
 
       {/* NGAN SACH */}
       {tab === "ngansach" && (
-        <div className="px-5 pt-5 space-y-7">
+        <div className="px-5 pt-5 space-y-5">
+          <div className="grid grid-cols-2 gap-2">
+            {[{ v: "hanmuc", l: "Hạn mức chi" }, { v: "kehoach", l: "Kế hoạch tháng" }].map((o) => (
+              <button key={o.v} type="button" onClick={() => setBudgetView(o.v)} aria-pressed={budgetView === o.v} className="sans text-sm rounded-lg"
+                style={{ minHeight: 44, fontWeight: 600, border: "1px solid " + (budgetView === o.v ? COLORS.cream : COLORS.border), background: budgetView === o.v ? COLORS.surface2 : "transparent", color: budgetView === o.v ? COLORS.cream : COLORS.textSecondary }}>
+                {o.l}
+              </button>
+            ))}
+          </div>
+          {budgetView === "kehoach" ? (
+            <CashflowPlanSection txs={txs} accounts={accounts} recurring={recurring} />
+          ) : (
           <Section
             title={`Ngân sách theo danh mục (Tháng ${pad(new Date().getMonth() + 1)}/${new Date().getFullYear()})`}
             right={
@@ -4313,6 +4384,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               onRemove={removeBudget}
             />
           </Section>
+          )}
            </div>
       )}
 
