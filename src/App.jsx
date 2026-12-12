@@ -7,7 +7,7 @@ import {
     Flame, ShieldCheck, Minus, CalendarDays, ChevronLeft, ChevronRight,
   Upload, FileText, Check,
 } from "lucide-react";
-import { PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, LabelList } from "recharts";
+import { PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, LabelList, ReferenceLine } from "recharts";
 import { supabase } from "./supabaseClient";
 import Login from "./Login";
 import * as pdfjsLib from "pdfjs-dist";
@@ -2200,6 +2200,8 @@ export default function App() {
   const [tab, setTab] = useState("nhap");
   const [entryType, setEntryType] = useState("expense");
   const [txPeriod, setTxPeriod] = useState("month");
+  const [recArchiveOpen, setRecArchiveOpen] = useState(false); // tab Định kỳ: nhóm Đã hoàn thành & tạm dừng
+  const [trendSelMonth, setTrendSelMonth] = useState(null);   // Xu hướng: tháng đang chọn (key YYYY-MM)
   const [budgetView, setBudgetView] = useState("hanmuc"); // tab Ngân sách: "hanmuc" | "kehoach"
   const [setScreen, setSetScreen] = useState(null);       // Cài đặt: null = danh mục chính, còn lại = màn con
   const [accFormOpen, setAccFormOpen] = useState(false);
@@ -3494,8 +3496,44 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
         if (t._transferLeg === "in") incByMonth[key] += t.amount;
       }
     });
-      return trendMonths.map((m) => ({ month: m.label, thu: incByMonth[m.key], chi: expByMonth[m.key] }));
+      return trendMonths.map((m) => ({ month: m.label, key: m.key, thu: incByMonth[m.key], chi: expByMonth[m.key] }));
   }, [trendFilteredTxs, trendMonths, refundTotalByOrigAllTime]);
+
+  // Trục dọc chia bước tròn (0,5 / 1 / 2 / 2,5 / 5 × 10^n) để nhãn không bị lặp "2tr, 2tr"
+  const trendTicks = useMemo(() => {
+    const max = Math.max(1, ...trendMonthlyData.map((d) => Math.max(d.thu, d.chi)));
+    const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * p).find((v) => v >= raw);
+    const top = Math.ceil(max / step) * step;
+    const ticks = [];
+    for (let v = 0; v <= top + step / 2; v += step) ticks.push(v);
+    return ticks;
+  }, [trendMonthlyData]);
+
+  // Danh sách chi tiết theo tháng, cùng cách tính với biểu đồ
+  const trendMonthGroups = useMemo(() => {
+    return trendMonths.slice().reverse().map((m) => {
+      const rows = [];
+      trendFilteredTxs.forEach((t) => {
+        if (monthKey(new Date(t.date + "T00:00:00")) !== m.key) return;
+        if (t.type === "income" && t.refundForTxId) return; // hoàn tiền đã trừ vào khoản chi gốc
+        let sign, amt = t.amount, label = t.note || t.vendor || t.category || "—";
+        if (t.type === "income") sign = "+";
+        else if (t.type === "expense") { sign = "-"; amt = Math.max(0, t.amount - (refundTotalByOrigAllTime[t.id] || 0)); }
+        else {
+          sign = t._transferLeg === "in" ? "+" : "-";
+          const other = accById(t._transferLeg === "in" ? t.accountId : t.toAccountId)?.name || "?";
+          label = `${t._transferLeg === "in" ? "Nhận từ" : "Chuyển sang"} ${other}${t.note ? " · " + t.note : ""}`;
+        }
+        rows.push({ key: t.id + (t._transferLeg || ""), id: t.id, date: t.date, sign, amt, label, color: t.type === "transfer" ? COLORS.transfer : sign === "+" ? COLORS.accent : COLORS.expense });
+      });
+      rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+      const thu = rows.filter((r) => r.sign === "+").reduce((s, r) => s + r.amt, 0);
+      const chi = rows.filter((r) => r.sign === "-").reduce((s, r) => s + r.amt, 0);
+      return { ...m, rows, thu, chi };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trendFilteredTxs, trendMonths, refundTotalByOrigAllTime, accounts]);
 
    const byCategory = useMemo(() => {
     const exp = {}, inc = {};
@@ -4196,10 +4234,22 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
 
     <div style={{ width: "100%", height: 340 }}>
       <ResponsiveContainer>
-        <LineChart data={trendMonthlyData} margin={{ top: 28, right: 12, left: 0, bottom: 28 }}>
+        <LineChart data={trendMonthlyData} margin={{ top: 28, right: 12, left: 0, bottom: 28 }}
+          onClick={(e) => {
+            const d = trendMonthlyData.find((x) => x.month === e?.activeLabel);
+            if (d) setTrendSelMonth((cur) => (cur === d.key ? null : d.key));
+          }}>
           <CartesianGrid stroke={COLORS.border} strokeDasharray="3 3" vertical={false} />
-          <XAxis dataKey="month" tick={{ fill: COLORS.textSecondary, fontSize: 13 }} />
-          <YAxis tick={{ fill: COLORS.textSecondary, fontSize: 12 }} tickFormatter={(v) => `${(v / 1000000).toFixed(0)}tr`} width={40} />
+          {trendSelMonth && (() => {
+            const d = trendMonthlyData.find((x) => x.key === trendSelMonth);
+            return d ? <ReferenceLine x={d.month} stroke={COLORS.cream} strokeOpacity={0.08} strokeWidth={36} /> : null;
+          })()}
+          <XAxis dataKey="month" tick={(p) => {
+            const sel = trendMonthlyData.find((x) => x.month === p.payload.value)?.key === trendSelMonth;
+            return <text x={p.x} y={p.y + 14} textAnchor="middle" fontSize={13} fontWeight={sel ? 700 : 400} fill={sel ? COLORS.cream : COLORS.textSecondary}>{p.payload.value}</text>;
+          }} />
+          <YAxis ticks={trendTicks} domain={[0, trendTicks[trendTicks.length - 1]]} tick={{ fill: COLORS.textSecondary, fontSize: 12 }}
+            tickFormatter={(v) => (v === 0 ? "0" : v >= 1e6 ? `${(v / 1e6).toLocaleString("vi-VN", { maximumFractionDigits: 1 })}tr` : `${Math.round(v / 1000)}k`)} width={44} />
           <Tooltip formatter={(v) => fmtVND(v)} contentStyle={{ background: COLORS.surface, border: `1px solid ${COLORS.border}` }} labelStyle={{ color: COLORS.textPrimary }} />
           <Legend wrapperStyle={{ fontSize: 13 }} />
           <Line type="monotone" dataKey="thu" name="Thu" stroke={COLORS.accent} strokeWidth={2} dot={{ r: 4 }}>
@@ -4210,6 +4260,52 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
           </Line>
         </LineChart>
       </ResponsiveContainer>
+    </div>
+    <p className="sans text-center" style={{ fontSize: 11, color: COLORS.textMuted, marginTop: -8 }}>Bấm vào một tháng trên biểu đồ hoặc thẻ tháng bên dưới để chỉ xem tháng đó.</p>
+
+    <div className="flex items-center justify-between">
+      <p className="sans text-sm" style={{ fontWeight: 600 }}>Chi tiết theo tháng</p>
+      {trendSelMonth
+        ? <Chip label={`${trendMonths.find((m) => m.key === trendSelMonth)?.label || ""} ✕ · xem cả 6 tháng`} active onClick={() => setTrendSelMonth(null)} />
+        : <span className="sans text-xs" style={{ color: COLORS.textMuted }}>{trendMonthGroups.reduce((s, g) => s + g.rows.length, 0)} giao dịch</span>}
+    </div>
+    <div className="space-y-2">
+      {trendMonthGroups.filter((g) => !trendSelMonth || g.key === trendSelMonth).map((g) => {
+        const open = trendSelMonth === g.key;
+        const net = g.thu - g.chi;
+        return (
+          <div key={g.key} className="rounded-lg p-3" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border }}>
+            <button type="button" className="w-full text-left" aria-expanded={open} onClick={() => setTrendSelMonth(open ? null : g.key)}>
+              <div className="flex items-center justify-between mb-2">
+                <span className="sans text-sm" style={{ fontWeight: 600 }}>{monthLabel(g.key)}</span>
+                <span className="sans text-xs" style={{ color: COLORS.textMuted }}>{g.rows.length} giao dịch</span>
+              </div>
+              <div className="flex items-end justify-between gap-3">
+                <div className="sans text-xs space-y-0.5">
+                  <p style={{ color: COLORS.accent }}>Thu: {fmtVND(g.thu)}</p>
+                  <p style={{ color: COLORS.expense }}>Chi: {fmtVND(g.chi)}</p>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <p className="sans text-xs" style={{ color: COLORS.textSecondary }}>Chênh lệch:</p>
+                  <p className="mono" style={{ fontSize: 15, fontWeight: 700, color: net < 0 ? COLORS.expense : COLORS.cream }}>{fmtVND(net)}</p>
+                </div>
+              </div>
+            </button>
+            {open && (
+              <div className="mt-2 pt-2 space-y-1" style={{ borderTop: "1px dashed " + COLORS.border }}>
+                {g.rows.map((r) => (
+                  <div key={r.key} className="flex justify-between sans text-xs" style={{ color: COLORS.textMuted, cursor: "pointer", minHeight: 28, alignItems: "center" }}
+                    onClick={() => { const t = txs.find((x) => x.id === r.id); if (t) setDetailTx(t); }}>
+                    <span style={{ minWidth: 0 }}>{fmtDate(r.date)} · {r.label}</span>
+                    <span className="mono" style={{ color: r.color, flexShrink: 0, marginLeft: 8 }}>{r.sign}{fmtVND(r.amt)}</span>
+                  </div>
+                ))}
+                {g.rows.length === 0 && <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có giao dịch.</p>}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   </div>
 )}
@@ -4411,8 +4507,13 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
             </div>
             <div className="space-y-4">
               {(() => {
-                const installmentItems = recurring.filter((r) => r.isInstallment);
-                const fixedItems = recurring.filter((r) => !r.isInstallment);
+                // Khoản đang chạy ở trên; đã hoàn thành / tạm dừng gom xuống cuối, mặc định thu gọn
+                const isDone = (r) => r.cycleCount > 0 && r.doneCount >= r.cycleCount;
+                const running = recurring.filter((r) => r.isActive !== false && !isDone(r));
+                const pausedItems = recurring.filter((r) => r.isActive === false && !isDone(r));
+                const doneItems = recurring.filter(isDone);
+                const installmentItems = running.filter((r) => r.isInstallment);
+                const fixedItems = running.filter((r) => !r.isInstallment);
                 const renderCard = (r) => {
                   const done = r.cycleCount > 0 && r.doneCount >= r.cycleCount;
                   const acc = accById(r.accountId);
@@ -4430,10 +4531,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                     />
                   );
                 };
-                const monthTotal = (items) => items.reduce((sum, r) => {
-                  const done = r.cycleCount > 0 && r.doneCount >= r.cycleCount;
-                  return (!done && r.repeatUnit === "month") ? sum + r.amount : sum;
-                }, 0);
+                const monthTotal = (items) => items.reduce((sum, r) => (r.repeatUnit === "month" ? sum + r.amount : sum), 0);
                 const installmentMonthTotal = monthTotal(installmentItems);
                 const fixedMonthTotal = monthTotal(fixedItems);
                 return (
@@ -4454,6 +4552,61 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                           {fixedMonthTotal > 0 && <span className="mono text-xs" style={{ color: COLORS.textSecondary }}>{fmtVND(fixedMonthTotal)}</span>}
                         </div>
                         <div className="space-y-2">{fixedItems.map(renderCard)}</div>
+                      </div>
+                    )}
+                    {pausedItems.length + doneItems.length > 0 && (
+                      <div>
+                        <button type="button" onClick={() => setRecArchiveOpen((o) => !o)} aria-expanded={recArchiveOpen}
+                          className="w-full flex items-center gap-3 text-left rounded-xl"
+                          style={{ minHeight: 60, padding: "10px 12px", background: COLORS.surface, border: "1px dashed " + COLORS.border, color: COLORS.textMuted, opacity: 0.9 }}>
+                          <span className="flex-1 min-w-0">
+                            <span className="sans text-sm block">Đã hoàn thành & tạm dừng</span>
+                            <span className="sans block" style={{ fontSize: 12 }}>{doneItems.length} hoàn thành · {pausedItems.length} tạm dừng</span>
+                          </span>
+                          <span className="sans text-xs">{pausedItems.length + doneItems.length}</span>
+                          <ChevronRight size={16} style={{ transform: recArchiveOpen ? "rotate(90deg)" : "none", transition: "transform .2s", flexShrink: 0 }} />
+                        </button>
+                        {recArchiveOpen && (
+                          <div className="rounded-xl overflow-hidden mt-2" style={{ background: COLORS.surface, border: "1px solid " + COLORS.border }}>
+                            {pausedItems.length > 0 && (
+                              <>
+                                <div className="sans flex items-center gap-2" style={{ padding: "10px 12px", background: "rgba(217,162,75,.12)", borderBottom: "1px solid " + COLORS.border, color: COLORS.warn, fontSize: 14, fontWeight: 700 }}>
+                                  <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: 999, background: COLORS.warn }} /> Tạm dừng · {pausedItems.length} khoản
+                                </div>
+                                {pausedItems.map((r) => (
+                                  <div key={r.id} className="flex items-center gap-3" style={{ padding: "10px 12px", borderBottom: "1px solid " + COLORS.border }}>
+                                    <div className="flex-1 min-w-0">
+                                      <p className="sans text-sm">{r.name}</p>
+                                      <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>
+                                        {fmtVND(r.amount)} · {accById(r.accountId)?.name || "—"} · {r.cycleCount > 0 ? `${r.doneCount}/${r.cycleCount} chu kỳ` : `đã ghi ${r.doneCount} lần`}
+                                      </p>
+                                    </div>
+                                    <button type="button" onClick={() => toggleRecurringActive(r)} className="sans text-sm rounded-md px-3"
+                                      style={{ minHeight: 40, border: "1px solid " + COLORS.accent, color: COLORS.accent, flexShrink: 0 }}>Kích hoạt lại</button>
+                                  </div>
+                                ))}
+                              </>
+                            )}
+                            {doneItems.length > 0 && (
+                              <>
+                                <div className="sans flex items-center gap-2" style={{ padding: "10px 12px", background: "rgba(139,174,102,.12)", borderBottom: "1px solid " + COLORS.border, color: COLORS.accent, fontSize: 14, fontWeight: 700 }}>
+                                  <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: 999, background: COLORS.accent }} /> Đã hoàn thành · {doneItems.length} khoản
+                                </div>
+                                <div className="rounded-lg" style={{ margin: 8, border: "1px dashed " + COLORS.border, opacity: 0.6 }}>
+                                  {doneItems.map((r, i) => (
+                                    <div key={r.id} className="flex items-center gap-3" style={{ padding: "10px 12px", borderTop: i ? "1px dashed " + COLORS.border : "none" }}>
+                                      <div className="flex-1 min-w-0">
+                                        <p className="sans text-sm">{r.name}</p>
+                                        <p className="sans" style={{ fontSize: 11, color: COLORS.textMuted }}>{fmtVND(r.amount)}/kỳ · {accById(r.accountId)?.name || "—"} · từ {fmtDate(r.startDate)}</p>
+                                      </div>
+                                      <span className="sans text-xs" style={{ flexShrink: 0 }}>{r.doneCount}/{r.cycleCount} ✓</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                     {recurring.length === 0 && <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Chưa có khoản định kỳ — thêm trong Cài đặt.</p>}
