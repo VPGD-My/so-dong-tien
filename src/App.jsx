@@ -10,6 +10,7 @@ import {
 import { PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, LabelList, ReferenceLine } from "recharts";
 import { supabase } from "./supabaseClient";
 import Login from "./Login";
+import { postOf, enrichTxs, getCashFlowDate, statementCutoffOf, refundView, addMonths, monthToDb, monthFromDb } from "./postingDate";
 import * as pdfjsLib from "pdfjs-dist";
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
 
@@ -76,6 +77,10 @@ function txFromDb(row) {
     occurrenceIndex: row.occurrence_index ?? null,
     splitGroupId: row.split_group_id,    // ← thêm dòng này
     refundForTxId: row.refund_for_tx_id, // ← thêm dòng này
+    postingDate: row.posting_date || null,            // ngày hạch toán riêng; null = theo nhóm / ngày bút toán
+    costMonth: monthFromDb(row.cost_month),           // "YYYY-MM"; null = theo mặc định
+    splitPostingDate: row.split_posting_date || null, // giá trị chung của cả nhóm gộp
+    splitCostMonth: monthFromDb(row.split_cost_month),
   };
 }
 
@@ -93,6 +98,10 @@ function txToDb(t) {
     recurring_id: t.recurringId || null,  // ← thêm dòng này
     split_group_id: t.splitGroupId || null, // ← thêm dòng này
     refund_for_tx_id: t.refundForTxId || null, // ← thêm dòng này
+    posting_date: t.postingDate || null,
+    cost_month: monthToDb(t.costMonth),
+    split_posting_date: t.splitPostingDate || null,
+    split_cost_month: monthToDb(t.splitCostMonth),
   };
 }
 
@@ -218,17 +227,6 @@ function monthRangeFromDate(d) {
   };
 }
 
-function getCashFlowDate(tx, account) {
-  const txDate = new Date(tx.date + "T00:00:00");
-  if (!account || account.type !== "credit") return txDate;
-  const day = txDate.getDate();
-  const belongsNext = day >= account.statementDay;
-  const statementMonth = txDate.getMonth() + (belongsNext ? 1 : 0);
-  const offset = account.dueMonthOffset ?? 1; // 0 = hạn TT cùng tháng chốt sao kê, 1 = hạn TT tháng sau
-  const dueMonth = statementMonth + offset;
-  return new Date(txDate.getFullYear(), dueMonth, account.dueDay);
-}
-
 function polarPt(cx, cy, r, angleDeg) {
   const rad = (angleDeg * Math.PI) / 180;
   return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
@@ -345,9 +343,9 @@ function isAppItemMatch(u, srow) {
   if (!amountsMatch(u.amount, srow.amount)) return false;
   const isPayment = u.sign === "-"; // "-" = khoản trả bớt nợ / CR trên sao kê
   if (srow.isCredit !== isPayment) return false;
-  const uDate = u.tx ? u.tx.date : u.children?.[0]?.tx?.date;
-  if (!uDate) return false;
-  return Math.abs(new Date(uDate) - new Date(srow.date)) <= 2 * 86400000;
+  const t = u.tx || u.children?.[0]?.tx;
+  if (!t) return false;
+  return [t.date, postOf(t)].some((d) => Math.abs(new Date(d) - new Date(srow.date)) <= 2 * 86400000);
 }
 
 function matchStatementToApp(statementRows, appItems) {
@@ -792,7 +790,7 @@ function RefundInline({ info, onEditTx }) {
         <div className="flex items-center gap-3" style={{ cursor: "pointer" }} onClick={() => setOpen(!open)}>
           <span className="sans text-xs w-20" style={{ color: COLORS.textSecondary }}>{label}</span>
           <div className="flex-1 h-2 rounded-full" style={{ background: COLORS.surface2 }}>
-            <div className="h-2 rounded-full" style={{ width: `${(amount / max) * 100}%`, background: color }} />
+            <div className="h-2 rounded-full" style={{ width: `${Math.max(0, (amount / max) * 100)}%`, background: color }} />
           </div>
           <span className="mono text-xs w-24 text-right">{fmtVND(amount)}</span>
         </div>
@@ -803,8 +801,8 @@ function RefundInline({ info, onEditTx }) {
               return (
                 <div key={t.id}>
                   <div className="flex justify-between sans text-xs" style={{ color: COLORS.textMuted, cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); onEditTx && onEditTx(t); }}>
-                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>{fmtDate(t.date)} · {t.note || t.vendor || "—"} <RefundBadge info={info} onEditTx={onEditTx} /> </span>
-                    <span className="mono" style={{ textDecoration: info?.isFull ? "line-through" : "none" }}>{fmtVND(t.amount)}</span>
+                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>{fmtDate(t.date)} · {t.note || t.vendor || "—"} <DateTags t={t} /> <RefundBadge info={info} onEditTx={onEditTx} /> </span>
+                    <span className="mono" style={{ color: t.refundForTxId ? COLORS.accent : undefined, textDecoration: info?.isFull ? "line-through" : "none" }}>{t.refundForTxId ? "−" : ""}{fmtVND(t.amount)}</span>
                   </div>
                   <RefundInline info={info} onEditTx={onEditTx} />
                 </div>
@@ -991,6 +989,78 @@ function RecurringItemCard({ r, acc, done, pending, txList, unitLabel, onEdit, o
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+// Nhãn ngày: chỉ hiện khi hạch toán khác ngày bút toán / chi phí tính vào tháng khác tháng hạch toán
+const fmtDayMonth = (iso) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+const shortMonth = (m) => `T${Number(m.slice(5, 7))}/${m.slice(0, 4)}`;
+function DateTags({ t }) {
+  const post = postOf(t);
+  const showCost = t.type !== "transfer" && t.effCostMonth && t.effCostMonth !== post.slice(0, 7);
+  if (post === t.date && !showCost) return null;
+  const tag = (text, color) => (
+    <span className="sans" style={{ fontSize: 10.5, border: "1px solid " + COLORS.border, borderRadius: 5, padding: "0 5px", color, whiteSpace: "nowrap" }}>{text}</span>
+  );
+  return (
+    <span style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+      {post !== t.date && tag(`HT ${fmtDayMonth(post)}`, COLORS.cream)}
+      {showCost && tag(`Chi phí ${shortMonth(t.effCostMonth)}`, COLORS.transfer)}
+    </span>
+  );
+}
+
+function PostingToggle({ open, onToggle, label }) {
+  return (
+    <button type="button" onClick={onToggle} aria-expanded={!!open} aria-label={label} title={label}
+      className="flex items-center justify-center rounded-md"
+      style={{ width: 46, minHeight: 44, flexShrink: 0, border: "1px solid " + (open ? COLORS.cream : COLORS.border), color: open ? COLORS.cream : COLORS.textSecondary, background: open ? "#3A3624" : COLORS.surface2 }}>
+      <CalendarDays size={18} />
+    </button>
+  );
+}
+
+// Khung ngày hạch toán + tháng tính chi phí. value: { postingDate, costMonth }, bỏ trống = theo mặc định.
+function PostingBox({ id, value, onChange, onClear, date, baseDate, baseLabel, inheritCost, inheritLabel, showCost, card }) {
+  const post = value.postingDate || baseDate;
+  const cost = value.costMonth || inheritCost || post.slice(0, 7);
+  const months = [-2, -1, 0, 1, 2, 3].map((n) => addMonths(date.slice(0, 7), n));
+  if (value.costMonth && !months.includes(value.costMonth)) months.push(value.costMonth);
+  let stm = null;
+  if (card?.statementDay) {
+    const c = statementCutoffOf(post, card), due = getCashFlowDate({ date: post }, card);
+    stm = `Sao kê ${pad(c.getDate())}/${pad(c.getMonth() + 1)}, trả ${pad(due.getDate())}/${pad(due.getMonth() + 1)}/${due.getFullYear()}`;
+  }
+  return (
+    <div className="rounded-lg p-3 space-y-2 mt-2" style={{ border: "1px solid " + COLORS.cream, background: COLORS.surface }}>
+      <div>
+        <div className="flex items-center justify-between">
+          <label className="lbl" htmlFor={"post-" + id} style={{ marginBottom: 0 }}>Ngày hạch toán</label>
+          <button type="button" onClick={onClear} className="sans text-xs" style={{ minHeight: 32, color: COLORS.textMuted }}>✕ Bỏ</button>
+        </div>
+        <div className="date-wrap">
+          <input id={"post-" + id} type="date" value={post} onChange={(e) => onChange({ postingDate: e.target.value })} />
+        </div>
+        {!value.postingDate && <p className="sans mt-1" style={{ fontSize: 11, color: COLORS.textMuted }}>Đang theo {baseLabel}.</p>}
+        {post < date && <p className="sans mt-1" style={{ fontSize: 11, color: COLORS.warn }}>Ngày hạch toán đang trước ngày bút toán.</p>}
+      </div>
+      <div className="flex gap-2">
+        <Chip label="Hôm sau" active={false} onClick={() => onChange({ postingDate: addDaysStr(date, 1) })} />
+        <Chip label="Đầu tháng sau" active={false} onClick={() => onChange({ postingDate: addMonths(date.slice(0, 7), 1) + "-01" })} />
+      </div>
+      {showCost && (
+        <div>
+          <label className="lbl" htmlFor={"cost-" + id}>Tính chi phí vào tháng</label>
+          <select id={"cost-" + id} value={value.costMonth || ""} onChange={(e) => onChange({ costMonth: e.target.value })}>
+            <option value="">{inheritLabel}</option>
+            {months.sort().map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+          </select>
+        </div>
+      )}
+      <p className="sans text-xs rounded-md px-3 py-2" style={{ background: COLORS.surface2, color: COLORS.textSecondary }}>
+        {stm || "Không thuộc sao kê thẻ"}{showCost && <><br />Chi phí tính vào {monthLabel(cost).toLowerCase()}</>}
+      </p>
     </div>
   );
 }
@@ -1336,7 +1406,7 @@ function BudgetPaceView({ budgets, currentMonthExpenseByCat, lastMonthExpenseByC
   );
 }
 
-function SplitGroupRow({ group, onEditTx, onEditGroup, refundMap }) {
+function SplitGroupRow({ group, onEditTx, onEditGroup, onDeleteGroup, refundMap }) {
   const [open, setOpen] = useState(false);
   const net = groupNet(group.items, group.accountId || groupAnchor(group.items));
   const total = Math.abs(net);
@@ -1358,6 +1428,7 @@ function SplitGroupRow({ group, onEditTx, onEditGroup, refundMap }) {
         <div className="flex flex-col items-end gap-1" style={{ flexShrink: 0 }}>
           <span className="mono text-sm" style={{ color: isIncome ? COLORS.accent : COLORS.expense }}>{isIncome ? "+" : "-"}{fmtVND(total)}</span>
           <span className="sans text-xs" style={{ color: COLORS.textMuted }}>{group.accName}</span>
+          <DateTags t={{ type: "transfer", date: group.items[0].date, splitPostingDate: group.items[0].splitPostingDate }} />
         </div>
       </div>
             {open && (
@@ -1367,13 +1438,23 @@ function SplitGroupRow({ group, onEditTx, onEditGroup, refundMap }) {
             return (
               <div key={t.id}>
                 <div className="flex justify-between sans text-xs" style={{ color: COLORS.textMuted, cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); onEditTx && onEditTx(t); }}>
-                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}><GroupChildLabel group={group} t={t} /> <RefundBadge info={info} onEditTx={onEditTx} /></span>
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}><GroupChildLabel group={group} t={t} /> <DateTags t={t} /> <RefundBadge info={info} onEditTx={onEditTx} /></span>
                   <span className="mono" style={{ textDecoration: info?.isFull ? "line-through" : "none" }}>{fmtVND(t.amount)}</span>
                 </div>
                 <RefundInline info={info} onEditTx={onEditTx} />
               </div>
             );
           })}
+          <div className="flex gap-2 pt-2 pb-3">
+            <button type="button" onClick={(e) => { e.stopPropagation(); onEditGroup(group); }} className="flex-1 rounded-md sans text-xs flex items-center justify-center gap-1.5"
+              style={{ minHeight: 40, border: "1px solid " + COLORS.cream, color: COLORS.cream }}>
+              <Pencil size={13} /> Sửa nhóm
+            </button>
+            <button type="button" onClick={(e) => { e.stopPropagation(); onDeleteGroup(group); }} className="flex-1 rounded-md sans text-xs flex items-center justify-center gap-1.5"
+              style={{ minHeight: 40, border: "1px solid " + COLORS.expense, color: COLORS.expense }}>
+              <Trash2 size={13} /> Xóa cả nhóm
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -1498,8 +1579,8 @@ function computePlanCalc({ txs, accounts, recurring, basisKey, defaultSaving, of
         }
       });
       const upcomingTotal = upcoming.reduce((s, u) => s + u.amount, 0);
-      const periodStart = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth() - 1, acc.statementDay) : null;
-      const periodEnd = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth(), cutoff.getDate() - 1) : null;
+      const periodStart = cutoff ? new Date(cutoff.getFullYear(), cutoff.getMonth() - 1, acc.statementDay + 1) : null;
+      const periodEnd = cutoff; // ngày chốt vẫn thuộc kỳ
       const due = cutoff ? dueDateForCutoff(cutoff, acc) : null;
       return {
         acc, swiped, swipedCount: swipedList.filter((t) => t.type === "expense").length, upcoming, upcomingTotal,
@@ -2178,7 +2259,9 @@ export default function App() {
   const [expenseCats, setExpenseCats] = useState([]);
   const [incomeCats, setIncomeCats] = useState([]);
   const [vendors, setVendors] = useState([]);
-  const [txs, setTxs] = useState([]);
+  const [rawTxs, setTxs] = useState([]);
+  const txs = useMemo(() => enrichTxs(rawTxs), [rawTxs]); // kèm ngày hạch toán / tháng chi phí đã tính
+  const [postingReady, setPostingReady] = useState(true); // false = DB chưa chạy migration ngày hạch toán
   const [recurring, setRecurring] = useState([]);
   const [budgets, setBudgets] = useState([]);
   const [editingId, setEditingId] = useState(null);
@@ -2319,6 +2402,7 @@ export default function App() {
   const [form, setForm] = useState({
     date: todayISO(), amount: "", category: "", member: "",
     accountId: "", vendor: "", note: "", fromAccountId: "", toAccountId: "",
+    postingDate: "", costMonth: "", postingOpen: false,
     });
   const [isSplitEntry, setIsSplitEntry] = useState(false);
   const [transferDir, setTransferDir] = useState("out"); // chuyển khoản gộp: "out" = chuyển đi từ 1 TK, "in" = nhận vào 1 TK
@@ -2394,7 +2478,10 @@ useEffect(() => {
     supabase.from("recurring_items").select("*"),
     supabase.from("budgets").select("*"),
   ]).then(([tx, acc, cat, mem, ven, rec, bud]) => {
-    if (tx.data) setTxs(tx.data.map(txFromDb));
+    if (tx.data) {
+      setTxs(tx.data.map(txFromDb));
+      setPostingReady(tx.data.length === 0 || "posting_date" in tx.data[0]);
+    }
     if (tx.error) showToast("Không tải đủ giao dịch, số dư có thể sai. Hãy tải lại app.");
     if (acc.data) setAccounts(acc.data.map(accFromDb));
     if (cat.data) {
@@ -2442,17 +2529,31 @@ useEffect(() => {
     if (isTransferSplit && l.kind === "transfer") return !!l.otherAccountId && l.otherAccountId !== anchorId;
     return !!l.category;
   });
+  // Chỉ lưu ngày hạch toán khi khác mặc định; DB chưa có cột thì bỏ các trường này để vẫn lưu được giao dịch thường
+  const ownDate = (d, base) => (d && d !== base ? d : null);
+  const toRow = (t) => {
+    const row = txToDb(t);
+    if (!postingReady) ["posting_date", "cost_month", "split_posting_date", "split_cost_month"].forEach((k) => delete row[k]);
+    return row;
+  };
+  const hasPosting = (x) => !!(x.postingDate || x.costMonth);
+  if (!postingReady && (hasPosting(form) || (isSplitEntry && splitLines.some(hasPosting)))) {
+    showToast("Database chưa có ngày hạch toán: chạy file 20261230_01 trước"); return;
+  }
+  const groupPosting = ownDate(form.postingDate, form.date);
   // Dòng dữ liệu cho 1 khoản trong nhóm gộp (hóa đơn / khoản thu / chuyển khoản gộp)
   const splitPayload = (l, groupId, recurringId = null) => {
-    const common = { date: form.date, amount: Number(l.amount), vendor: form.vendor, note: l.note || form.note, splitGroupId: groupId, recurringId };
+    const common = { date: form.date, amount: Number(l.amount), vendor: form.vendor, note: l.note || form.note, splitGroupId: groupId, recurringId,
+      postingDate: ownDate(l.postingDate, groupPosting || form.date), costMonth: l.costMonth, splitPostingDate: groupPosting, splitCostMonth: form.costMonth };
     if (isTransferSplit) {
-      if (l.kind === "expense") return txToDb({ ...common, type: "expense", accountId: anchorId, category: l.category, member: l.member });
-      if (l.kind === "refund") return txToDb({ ...common, type: "income", accountId: anchorId, category: "Hoàn tiền", member: l.member, refundForTxId: l.refundForTxId });
-      return txToDb(transferDir === "out"
+      if (l.kind === "expense") return toRow({ ...common, type: "expense", accountId: anchorId, category: l.category, member: l.member });
+      if (l.kind === "refund") return toRow({ ...common, type: "income", accountId: anchorId, category: "Hoàn tiền", member: l.member, refundForTxId: l.refundForTxId });
+      common.costMonth = null; // chuyển khoản không tính chi phí
+      return toRow(transferDir === "out"
         ? { ...common, type: "transfer", accountId: anchorId, toAccountId: l.otherAccountId }
         : { ...common, type: "transfer", accountId: l.otherAccountId, toAccountId: anchorId });
     }
-    return txToDb({
+    return toRow({
       ...common, type: entryType, accountId: form.accountId, member: l.member,
       category: isRefundLine(l) ? "Hoàn tiền" : l.category, refundForTxId: isRefundLine(l) ? l.refundForTxId : null,
     });
@@ -2542,15 +2643,15 @@ useEffect(() => {
   if (entryType === "transfer") {
     if (form.fromAccountId === form.toAccountId) { showToast("Tài khoản chuyển và nhận phải khác nhau"); return; }
     const originalTr = editingId ? txs.find((t) => t.id === editingId) : null;
-    payload = txToDb({ type: "transfer", date: form.date, amount: Number(form.amount), accountId: form.fromAccountId, toAccountId: form.toAccountId, note: form.note, splitGroupId: originalTr?.splitGroupId || null });
+    payload = toRow({ type: "transfer", postingDate: groupPosting, date: form.date, amount: Number(form.amount), accountId: form.fromAccountId, toAccountId: form.toAccountId, note: form.note, splitGroupId: originalTr?.splitGroupId || null });
     } else {
     const original = editingId ? txs.find((t) => t.id === editingId) : null;
-    payload = txToDb({ type: entryType, date: form.date, amount: Number(form.amount), category: form.category, member: form.member, accountId: form.accountId, vendor: form.vendor, note: form.note, refundForTxId: entryType === "income" ? refundForTxId : null, recurringId: original?.recurringId || null, splitGroupId: original?.splitGroupId || null });
+    payload = toRow({ type: entryType, postingDate: groupPosting, costMonth: form.costMonth, date: form.date, amount: Number(form.amount), category: form.category, member: form.member, accountId: form.accountId, vendor: form.vendor, note: form.note, refundForTxId: entryType === "income" ? refundForTxId : null, recurringId: original?.recurringId || null, splitGroupId: original?.splitGroupId || null });
   }
   if (editingId) {
     const { data, error } = await supabase.from("transactions").update(payload).eq("id", editingId).select().single();
     if (error) { console.error(error); showToast("Không lưu được: " + error.message); return; }
-    setTxs(txs.map((t) => t.id === editingId ? txFromDb(data) : t));
+    setTxs((prev) => prev.map((t) => t.id === editingId ? txFromDb(data) : t));
     setEditingId(null);
     showToast("Đã cập nhật giao dịch");
     setEntryOpen(false);
@@ -2559,7 +2660,7 @@ useEffect(() => {
     if (error) { console.error(error); showToast("Không lưu được: " + error.message); return; }
     setTxs((prev) => [txFromDb(data), ...prev]);
   }
-  setForm({ ...form, amount: "", note: "", vendor: "" });
+  setForm({ ...form, amount: "", note: "", vendor: "", postingDate: "", costMonth: "", postingOpen: false });
   showToast(form.date !== todayISO() ? `Đã lưu giao dịch ngày ${fmtDate(form.date)}` : "Đã lưu giao dịch");
   setEntryOpen(false);
   if (returnToReconcile) setTab("baocao");
@@ -2575,13 +2676,30 @@ useEffect(() => {
       ? txs.filter((t) => t.splitGroupId === target.splitGroupId && t.id !== id)
       : [];
     if (siblings.length && !window.confirm(`Đây là khoản gốc của một kỳ định kỳ gộp. Xóa sẽ xóa cả ${siblings.length + 1} khoản của kỳ này. Tiếp tục?`)) return;
-    const ids = [id, ...siblings.map((s) => s.id)];
+    await softDeleteTxs([target, ...siblings]);
+  }
 
+  // Xóa cả nhóm gộp một lần (xóa mềm, cùng một lệnh nên khôi phục được cả nhóm)
+  async function removeGroup(groupId) {
+    const items = txs.filter((t) => t.splitGroupId === groupId);
+    if (!items.length) return false;
+    const ids = new Set(items.map((t) => t.id));
+    const refunded = txs.filter((t) => t.refundForTxId && ids.has(t.refundForTxId) && !ids.has(t.id)).reduce((s, t) => s + t.amount, 0);
+    const title = groupTitle({ items, type: items[0].type, vendor: items[0].vendor, note: items[0].note });
+    const msg = `Xóa cả nhóm "${title}"? ${items.length} khoản, tổng ${fmtVND(Math.abs(groupNet(items, groupAnchor(items))))}. Khôi phục được trong Cài đặt › Giao dịch đã xóa.`
+      + (refunded ? `\n\nCó khoản đã được hoàn ${fmtVND(refunded)}. Giao dịch hoàn tiền vẫn giữ lại, nên kiểm tra sau khi xóa.` : "");
+    if (!window.confirm(msg)) return false;
+    return softDeleteTxs(items);
+  }
+
+  async function softDeleteTxs(items) {
+    const ids = items.map((t) => t.id);
     const { error } = await supabase.rpc("soft_delete_transactions", { p_ids: ids });
-    if (error) { console.error(error); showToast("Không xóa được: " + error.message); return; }
+    if (error) { console.error(error); showToast("Không xóa được: " + error.message); return false; }
     setTxs((prev) => prev.filter((t) => !ids.includes(t.id)));
     setTrash(null); // thùng rác tải lại khi mở
     // Khoản con của kỳ định kỳ gộp (không có occurrence_index) không ảnh hưởng done_count
+    const target = items.find((t) => t.recurringId && t.occurrenceIndex != null) || items[0];
     const isRecurringSplitChild = !!(target.recurringId && target.splitGroupId && target.occurrenceIndex == null);
     if (target.recurringId && !isRecurringSplitChild) {
       const r = recurring.find((x) => x.id === target.recurringId);
@@ -2595,6 +2713,7 @@ useEffect(() => {
       }
     }
     showToast(`${ids.length > 1 ? `Đã xóa ${ids.length} khoản` : "Đã xóa giao dịch"} · khôi phục trong Cài đặt › Giao dịch đã xóa`);
+    return true;
   }
 
   // ---------- Biên bản chốt cuối năm ----------
@@ -2698,10 +2817,22 @@ useEffect(() => {
       date: t.date, amount: String(t.amount), category: t.category || "", member: t.member || "",
       accountId: t.accountId || "", vendor: t.vendor || "", note: t.note || "",
       fromAccountId: t.accountId || "", toAccountId: t.toAccountId || "",
+      postingDate: t.postingDate || "", costMonth: t.costMonth || "", postingOpen: !!(t.postingDate || t.costMonth),
     });
     setRefundForTxId(t.refundForTxId || null);
     setIsRefundEntry(!!t.refundForTxId);
     setEntryOpen(true);
+  }
+
+  // Mở sửa nhóm với ĐỦ các khoản (danh sách đang lọc / đang tìm có thể chỉ hiện một phần nhóm)
+  function openGroupEdit(groupId) {
+    const items = txs.filter((t) => t.splitGroupId === groupId);
+    if (!items.length) return;
+    const first = items[0], acc = accById(first.accountId);
+    startEditSplitGroup(decorateGroup({
+      id: groupId, type: first.type, accountId: first.accountId, accName: acc?.name, accType: acc?.type,
+      vendor: first.vendor, note: first.note, items,
+    }));
   }
 
   function startEditSplitGroup(group) {
@@ -2720,9 +2851,12 @@ useEffect(() => {
       date: group.items[0].date, amount: String(total), category: "", member: "",
       accountId: group.accountId || "", vendor: group.vendor || "", note: group.note || "",
       fromAccountId: isTransferGroup && dir === "out" ? anchor : "", toAccountId: isTransferGroup && dir === "in" ? anchor : "",
+      postingDate: group.items[0].splitPostingDate || "", costMonth: group.items[0].splitCostMonth || "",
+      postingOpen: !!(group.items[0].splitPostingDate || group.items[0].splitCostMonth),
     });
     setSplitLines(group.items.map((t) => ({
       id: t.id, category: t.category || "", member: t.member || "", amount: String(t.amount), note: t.note || "",
+      postingDate: t.postingDate || "", costMonth: t.costMonth || "", postingOpen: !!(t.postingDate || t.costMonth),
       locked: !!(t.recurringId && t.occurrenceIndex != null),
       refund: !!t.refundForTxId, refundForTxId: t.refundForTxId || null, refundQuery: "",
       kind: isTransferGroup ? (t.type === "transfer" ? "transfer" : t.type === "expense" ? "expense" : "refund") : undefined,
@@ -2754,6 +2888,7 @@ useEffect(() => {
       date: todayISO(), amount: "", category: "", member: members[0] || "",
       accountId: accounts[0]?.id || "", vendor: "", note: "",
       fromAccountId: accounts[0]?.id || "", toAccountId: accounts[1]?.id || accounts[0]?.id || "",
+      postingDate: "", costMonth: "", postingOpen: false,
     });
         setIsSplitEntry(false);
     setSplitLines([{ id: "l0", category: expenseCats[0] || "", member: members[0] || "", amount: "", note: "" }]);
@@ -3132,7 +3267,7 @@ async function toggleRecurringActive(r) {
     if (t.type !== "expense") return;
     if (t.recurringId) return;
     if (recurringCats.has(t.category)) return;
-    if (monthKey(new Date(t.date + "T00:00:00")) !== lastMonthKey) return;
+    if (t.effCostMonth !== lastMonthKey) return;
     lastMonthByCat[t.category] = (lastMonthByCat[t.category] || 0) + t.amount;
   });
 
@@ -3252,7 +3387,7 @@ const reconcile = useMemo(() => {
     const balanceAsOf = (dateStr) => {
       let bal = acc.openingBalance || 0;
       txs.forEach((t) => {
-        if (t.date > dateStr) return;
+        if (t.effPost > dateStr) return; // sao kê tính theo ngày hạch toán
         if (t.accountId === acc.id) {
           if (t.type === "income") bal += t.amount;
           if (t.type === "expense") bal -= t.amount;
@@ -3263,10 +3398,10 @@ const reconcile = useMemo(() => {
       return bal;
     };
 
-    const txsInRange = (fromInclusiveStr, toExclusiveStr) => txs.filter((t) => {
-      if (!(t.date >= fromInclusiveStr && t.date < toExclusiveStr)) return false;
-      return t.accountId === acc.id || (t.toAccountId === acc.id && t.type === "transfer");
-    });
+    const onAcc = (t) => t.accountId === acc.id || (t.toAccountId === acc.id && t.type === "transfer");
+    const txsInRange = (fromInclusiveStr, toExclusiveStr) => txs.filter((t) => t.effPost >= fromInclusiveStr && t.effPost < toExclusiveStr && onAcc(t));
+    // "22/01/2027 (HT 23/01)" khi ngày hạch toán khác ngày bút toán
+    const dateLabel = (t) => fmtDate(t.date) + (t.effPost !== t.date ? ` (HT ${fmtDayMonth(t.effPost)})` : "");
 
     const toItemsGrouped = (list, showRefundsAsItems) => {
       const refundsByOrig = {};
@@ -3289,7 +3424,7 @@ const reconcile = useMemo(() => {
 
       const toItem = (t) => {
         const isPayment = (t.accountId === acc.id && t.type === "income") || (t.toAccountId === acc.id && t.type === "transfer");
-        return { label: `${fmtDate(t.date)} · ${t.note || t.vendor || t.category || "—"}`, amount: t.amount, sign: isPayment ? "-" : "+", tx: t, refundInfo: buildRefundInfo(t) };
+        return { label: `${dateLabel(t)} · ${t.note || t.vendor || t.category || "—"}`, amount: t.amount, sign: isPayment ? "-" : "+", tx: t, refundInfo: buildRefundInfo(t) };
       };
 
       const seen = new Map();
@@ -3329,7 +3464,8 @@ const reconcile = useMemo(() => {
     const tbgdRemaining = Math.max(0, closingBalance - paymentsAfterClosing);
 
     const currentBalance = Math.max(0, -(balances[acc.id] || 0));
-        const currentTxs = txsInRange(addDaysStr(prevCutoffStr, 1), toISODate(new Date(new Date(todayStr).getFullYear(), new Date(todayStr).getMonth(), new Date(todayStr).getDate() + 1)));
+        // Dư nợ hiện tại theo ngày bút toán: gồm cả khoản đã quẹt nhưng ngân hàng chưa hạch toán
+    const currentTxs = txs.filter((t) => t.effPost > prevCutoffStr && t.date <= todayStr && onAcc(t));
     const installmentBalance = installmentReserved[acc.id] || 0;
     const installmentItems = recurring
       .filter((r) => r.isInstallment && r.accountId === acc.id && r.principal)
@@ -3361,10 +3497,12 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
   const netWorth = useMemo(() => accounts.filter((a) => a.includeNetWorth).reduce((s, a) => s + (balances[a.id] || 0), 0), [accounts, balances]);
   const liabilities = useMemo(() => accounts.filter((a) => a.type === "credit" || a.type === "payable").reduce((s, a) => s + Math.max(0, -(balances[a.id] || 0)), 0), [accounts, balances]);
 
+  // Ngày xếp vào báo cáo. "Theo ngày ghi nhận": tháng tính chi phí (mặc định theo ngày hạch toán, hoàn tiền theo khoản chi gốc).
+  // "Theo dòng tiền": ngày tiền thực ra; chi và hoàn tiền trên thẻ theo hạn trả của kỳ sao kê.
   function effDate(t) {
-    if (t.type !== "expense") return new Date(t.date + "T00:00:00");
-    if (dateBasis === "phatsinh") return new Date(t.date + "T00:00:00");
-    return getCashFlowDate(t, accById(t.accountId));
+    if (dateBasis === "phatsinh") return new Date(t.effCostDate + "T00:00:00");
+    if (t.type === "expense" || t.refundForTxId) return getCashFlowDate(t, accById(t.accountId));
+    return new Date(t.date + "T00:00:00");
   }
 
   const filteredTxs = useMemo(() => {
@@ -3381,7 +3519,8 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
       if (t.type === "transfer") return;
       const key = monthKey(effDate(t));
       groups[key] = groups[key] || { income: 0, expense: 0 };
-      groups[key][t.type] += t.amount;
+      if (t.refundForTxId) groups[key].expense -= t.amount; // hoàn tiền giảm chi, không phải thu nhập
+      else groups[key][t.type] += t.amount;
     });
     return Object.entries(groups).sort((a, b) => (a[0] < b[0] ? 1 : -1));
   }, [filteredTxs, dateBasis]);
@@ -3407,18 +3546,14 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
     filteredTxs.filter((t) => t.type !== "transfer").forEach((t) => {
       const key = t.member || "Chưa gán thành viên";
       g[key] = g[key] || { income: 0, expense: 0 };
-      g[key][t.type] += t.amount;
+      if (t.refundForTxId) g[key].expense -= t.amount;
+      else g[key][t.type] += t.amount;
     });
     return g;
   }, [filteredTxs]);
 
-  const refundTotalByOrigInPeriod = useMemo(() => {
-    const g = {};
-    filteredTxs.forEach((t) => {
-      if (t.type === "income" && t.refundForTxId) g[t.refundForTxId] = (g[t.refundForTxId] || 0) + t.amount;
-    });
-    return g;
-  }, [filteredTxs]);
+  const txById = useMemo(() => Object.fromEntries(txs.map((t) => [t.id, t])), [txs]);
+  const refunds = useMemo(() => refundView(txs), [txs]);
 
   const refundTotalByOrigAllTime = useMemo(() => {
     const g = {};
@@ -3440,18 +3575,24 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
 
   const trendTxs = useMemo(() => {
     const keys = new Set(trendMonths.map((m) => m.key));
-    const inRange = txs.filter((t) => keys.has(monthKey(new Date(t.date + "T00:00:00"))));
+    const inRange = txs.filter((t) => keys.has(t.effCostMonth));
+    const movedOrig = new Map(refunds.moved.map((m) => [m.refund.id, m.orig]));
     const expanded = [];
     inRange.forEach((t) => {
       if (t.type === "transfer") {
         expanded.push({ ...t, _transferLeg: "out", _effAccountId: t.accountId });
         expanded.push({ ...t, _transferLeg: "in", _effAccountId: t.toAccountId });
+      } else if (t.refundForTxId) {
+        // Hoàn tiền cùng tháng đã trừ vào khoản gốc; khác tháng thì đứng riêng, lọc theo thuộc tính khoản gốc
+        if (!movedOrig.has(t.id)) return;
+        const o = movedOrig.get(t.id) || t;
+        expanded.push({ ...t, category: o.category, vendor: o.vendor, member: o.member, _effAccountId: o.accountId });
       } else {
         expanded.push({ ...t, _effAccountId: t.accountId });
       }
     });
     return expanded;
-  }, [txs, trendMonths]);
+  }, [txs, trendMonths, refunds]);
 
   const trendFilterOptions = useMemo(() => {
     const cat = new Set(), ven = new Set(), mem = new Set();
@@ -3485,10 +3626,13 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
     const incByMonth = {}, expByMonth = {};
     trendMonths.forEach((m) => { incByMonth[m.key] = 0; expByMonth[m.key] = 0; });
     trendFilteredTxs.forEach((t) => {
-      const key = monthKey(new Date(t.date + "T00:00:00"));
-      if (t.type === "income" && !t.refundForTxId) incByMonth[key] += t.amount;
+      const key = t.effCostMonth;
+      if (t.type === "income") {
+        if (t.refundForTxId) expByMonth[key] -= t.amount;
+        else incByMonth[key] += t.amount;
+      }
       if (t.type === "expense") {
-        const refunded = refundTotalByOrigAllTime[t.id] || 0;
+        const refunded = refunds.netted[t.id] || 0;
         expByMonth[key] += Math.max(0, t.amount - refunded);
       }
       if (t.type === "transfer") {
@@ -3497,7 +3641,7 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
       }
     });
       return trendMonths.map((m) => ({ month: m.label, key: m.key, thu: incByMonth[m.key], chi: expByMonth[m.key] }));
-  }, [trendFilteredTxs, trendMonths, refundTotalByOrigAllTime]);
+  }, [trendFilteredTxs, trendMonths, refunds]);
 
   // Trục dọc chia bước tròn (0,5 / 1 / 2 / 2,5 / 5 × 10^n) để nhãn không bị lặp "2tr, 2tr"
   const trendTicks = useMemo(() => {
@@ -3515,62 +3659,39 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
     return trendMonths.slice().reverse().map((m) => {
       const rows = [];
       trendFilteredTxs.forEach((t) => {
-        if (monthKey(new Date(t.date + "T00:00:00")) !== m.key) return;
-        if (t.type === "income" && t.refundForTxId) return; // hoàn tiền đã trừ vào khoản chi gốc
+        if (t.effCostMonth !== m.key) return;
         let sign, amt = t.amount, label = t.note || t.vendor || t.category || "—";
         if (t.type === "income") sign = "+";
-        else if (t.type === "expense") { sign = "-"; amt = Math.max(0, t.amount - (refundTotalByOrigAllTime[t.id] || 0)); }
+        else if (t.type === "expense") { sign = "-"; amt = Math.max(0, t.amount - (refunds.netted[t.id] || 0)); }
         else {
           sign = t._transferLeg === "in" ? "+" : "-";
           const other = accById(t._transferLeg === "in" ? t.accountId : t.toAccountId)?.name || "?";
           label = `${t._transferLeg === "in" ? "Nhận từ" : "Chuyển sang"} ${other}${t.note ? " · " + t.note : ""}`;
         }
-        rows.push({ key: t.id + (t._transferLeg || ""), id: t.id, date: t.date, sign, amt, label, color: t.type === "transfer" ? COLORS.transfer : sign === "+" ? COLORS.accent : COLORS.expense });
+        rows.push({ key: t.id + (t._transferLeg || ""), id: t.id, refund: !!t.refundForTxId, date: t.date, sign, amt, label, color: t.type === "transfer" ? COLORS.transfer : sign === "+" ? COLORS.accent : COLORS.expense });
       });
       rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-      const thu = rows.filter((r) => r.sign === "+").reduce((s, r) => s + r.amt, 0);
-      const chi = rows.filter((r) => r.sign === "-").reduce((s, r) => s + r.amt, 0);
+      const thu = rows.filter((r) => r.sign === "+" && !r.refund).reduce((s, r) => s + r.amt, 0);
+      const chi = rows.reduce((s, r) => s + (r.sign === "-" ? r.amt : r.refund ? -r.amt : 0), 0);
       return { ...m, rows, thu, chi };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trendFilteredTxs, trendMonths, refundTotalByOrigAllTime, accounts]);
+  }, [trendFilteredTxs, trendMonths, refunds, accounts]);
 
    const byCategory = useMemo(() => {
     const exp = {}, inc = {};
     filteredTxs.forEach((t) => {
-      if (t.type === "expense") {
-        const refunded = refundTotalByOrigInPeriod[t.id] || 0;
-        exp[t.category] = (exp[t.category] || 0) + Math.max(0, t.amount - refunded);
-      }
+      if (t.type === "expense") exp[t.category] = (exp[t.category] || 0) + t.amount;
       if (t.type === "income") {
         if (t.refundForTxId) {
-          inc["Hoàn tiền"] = (inc["Hoàn tiền"] || 0) + t.amount;
-        } else {
-          inc[t.category] = (inc[t.category] || 0) + t.amount;
-        }
+          // Hoàn tiền giảm chi của danh mục gốc, không tính là thu nhập
+          const cat = txById[t.refundForTxId]?.category || "Hoàn tiền";
+          exp[cat] = (exp[cat] || 0) - t.amount;
+        } else inc[t.category] = (inc[t.category] || 0) + t.amount;
       }
     });
     return { exp, inc };
-  }, [filteredTxs, refundTotalByOrigInPeriod]);
-
-      const refundsByOriginalTxId = useMemo(() => {
-    const raw = {};
-    filteredTxs.filter((t) => t.type === "income" && t.refundForTxId).forEach((t) => {
-      if (!raw[t.refundForTxId]) raw[t.refundForTxId] = [];
-      raw[t.refundForTxId].push(t);
-    });
-    const g = {};
-    Object.entries(raw).forEach(([origId, refunds]) => {
-      const orig = txs.find((x) => x.id === origId);
-      if (!orig) return;
-      const total = refunds.reduce((s, r) => s + r.amount, 0);
-      const isFull = total >= orig.amount;
-      const withNames = refunds.map((r) => ({ ...r, diffAccountName: r.accountId !== orig.accountId ? (accById(r.accountId)?.name || "TK khác") : null }));
-      const sameAccountOnly = withNames.every((r) => !r.diffAccountName);
-      g[origId] = { list: withNames, isFull, showDetail: !(isFull && sameAccountOnly && withNames.length === 1) };
-    });
-    return g;
-  }, [filteredTxs, txs, accounts]);
+  }, [filteredTxs, txById]);
 
     const refundsByOriginalTxIdAll = useMemo(() => {
     const raw = {};
@@ -3606,16 +3727,24 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
     return !!orig && sameGroup(orig);
   };
 
+  // Danh sách chi của 1 danh mục / NCC, kèm khoản hoàn mà khoản chi gốc không nằm trong kỳ báo cáo
+  const expenseRowsOf = (match) => filteredTxs.filter((t) => {
+    if (t.type === "expense") return match(t);
+    if (!t.refundForTxId || filteredTxById[t.refundForTxId]) return false;
+    return match(txById[t.refundForTxId] || { category: "Hoàn tiền" });
+  });
+
   const byVendor = useMemo(() => {
     const g = {};
-    filteredTxs.filter((t) => t.type === "expense" && t.vendor).forEach((t) => {
-      const refunded = refundTotalByOrigInPeriod[t.id] || 0;
-      g[t.vendor] = (g[t.vendor] || 0) + Math.max(0, t.amount - refunded);
+    filteredTxs.forEach((t) => {
+      if (t.type === "expense" && t.vendor) g[t.vendor] = (g[t.vendor] || 0) + t.amount;
+      const v = t.refundForTxId && txById[t.refundForTxId]?.vendor;
+      if (v) g[v] = (g[v] || 0) - t.amount;
     });
     return g;
-  }, [filteredTxs, refundTotalByOrigInPeriod]);
+  }, [filteredTxs, txById]);
 
-  const pieExpense = useMemo(() => Object.entries(byCategory.exp).map(([name, value]) => ({ name, value })), [byCategory]);
+  const pieExpense = useMemo(() => Object.entries(byCategory.exp).map(([name, value]) => ({ name, value })).filter((d) => d.value > 0), [byCategory]);
   const pieIncome = useMemo(() => Object.entries(byCategory.inc).map(([name, value]) => ({ name, value })), [byCategory]);
 
   const refundCandidates = useMemo(() => {
@@ -3635,26 +3764,24 @@ closingBalance, openingBalance, cycleItems: toItemsGrouped(cycleTxs),      cycle
 
   const selectedRefundTx = useMemo(() => txs.find((t) => t.id === refundForTxId) || null, [txs, refundForTxId]);
 
-  const currentMonthExpenseByCat = useMemo(() => {
-  const key = monthKey(new Date(todayISO() + "T00:00:00"));
-  const g = {};
-    txs.filter((t) => t.type === "expense" && monthKey(new Date(t.date + "T00:00:00")) === key).forEach((t) => {
-      const refunded = refundTotalByOrigAllTime[t.id] || 0;
-      g[t.category] = (g[t.category] || 0) + Math.max(0, t.amount - refunded);
-    });
-    return g;
-  }, [txs, refundTotalByOrigAllTime]);
-
-  const lastMonthExpenseByCat = useMemo(() => {
-    const now = new Date(todayISO() + "T00:00:00");
-    const key = monthKey(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+  // Chi theo danh mục của 1 tháng chi phí, đã trừ hoàn tiền (dùng cho hạn mức)
+  const expenseByCatOfMonth = (key) => {
     const g = {};
-    txs.filter((t) => t.type === "expense" && monthKey(new Date(t.date + "T00:00:00")) === key).forEach((t) => {
-      const refunded = refundTotalByOrigAllTime[t.id] || 0;
-      g[t.category] = (g[t.category] || 0) + Math.max(0, t.amount - refunded);
+    txs.forEach((t) => {
+      if (t.type !== "expense" || t.effCostMonth !== key) return;
+      g[t.category] = (g[t.category] || 0) + Math.max(0, t.amount - (refunds.netted[t.id] || 0));
     });
+    refunds.moved.forEach(({ refund, orig }) => {
+      if (refund.effCostMonth === key && orig) g[orig.category] = (g[orig.category] || 0) - refund.amount;
+    });
+    Object.keys(g).forEach((c) => { g[c] = Math.max(0, g[c]); });
     return g;
-  }, [txs, refundTotalByOrigAllTime]);
+  };
+  const thisMonth = todayISO().slice(0, 7);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const currentMonthExpenseByCat = useMemo(() => expenseByCatOfMonth(thisMonth), [txs, refunds, thisMonth]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const lastMonthExpenseByCat = useMemo(() => expenseByCatOfMonth(addMonths(thisMonth, -1)), [txs, refunds, thisMonth]);
 
   const rangeBounds = useMemo(() => {
     let a = dateFrom || null, b = dateTo || null;
@@ -3731,6 +3858,9 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
       if (t.type === "income") map[t.date].income += t.amount;
       if (t.type === "expense") map[t.date].expense += t.amount;
     });
+
+    // Giao dịch vừa thêm / sửa nằm đầu mảng, nên xếp lại theo ngày bút toán
+    groups.sort((x, y) => (x.date < y.date ? 1 : -1));
 
     groups.forEach((day) => {
       const seen = new Map();
@@ -3911,7 +4041,8 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
         </div>
             <div style={{ padding: "0 12px" }}>
                 {day.txs.map((t) => {
-                  if (t.isGroup) return <SplitGroupRow key={t.id} group={t} onEditTx={setDetailTx} onEditGroup={startEditSplitGroup} refundMap={refundsByOriginalTxIdAll} />;                  const acc = accById(t.accountId);
+                  if (t.isGroup) return <SplitGroupRow key={t.id} group={t} onEditTx={setDetailTx} onEditGroup={(g) => openGroupEdit(g.id)} onDeleteGroup={(g) => removeGroup(g.id)} refundMap={refundsByOriginalTxIdAll} />;
+                  const acc = accById(t.accountId);
                   const color = t.type === "income" ? COLORS.accent : t.type === "transfer" ? COLORS.transfer : COLORS.expense;
                   const sign = t.type === "income" ? "+" : t.type === "transfer" ? "" : "-";
                   return (
@@ -3930,6 +4061,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                       <div className="flex flex-col items-end gap-1" style={{ flexShrink: 0 }}>
                         <span className="mono text-sm" style={{ color }}>{sign}{fmtVND(t.amount)}</span>
                         <span className="sans text-xs" style={{ color: COLORS.textMuted }}>{acc?.name}</span>
+                        <DateTags t={t} />
                       </div>
                     </div>
                   );
@@ -3998,19 +4130,17 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               <div>
                 <p className="sans text-xs mb-2" style={{ color: COLORS.textSecondary }}>Chi tiêu theo danh mục (bấm để xem chi tiết)</p>
                 {Object.entries(byCategory.exp).sort((a, b) => b[1] - a[1]).map(([cat, amt]) => {
-                  const max = Math.max(...Object.values(byCategory.exp));
-                  const txList = filteredTxs.filter((t) => t.type === "expense" && t.category === cat);
+                  const max = Math.max(1, ...Object.values(byCategory.exp));
+                  const txList = expenseRowsOf((o) => o.category === cat);
                   return <CategoryRow key={cat} label={cat} amount={amt} max={max} color={COLORS.expense} txList={txList} onEditTx={setDetailTx} refundMap={refundsByOriginalTxIdAll} />;
                 })}
-                {pieExpense.length === 0 && <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có dữ liệu trong khoảng ngày đã chọn.</p>}
+                {Object.keys(byCategory.exp).length === 0 && <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có dữ liệu trong khoảng ngày đã chọn.</p>}
               </div>
               <div>
                 <p className="sans text-xs mb-2" style={{ color: COLORS.textSecondary }}>Thu nhập theo danh mục (bấm để xem chi tiết)</p>
                 {Object.entries(byCategory.inc).sort((a, b) => b[1] - a[1]).map(([cat, amt]) => {
                   const max = Math.max(...Object.values(byCategory.inc));
-                  const txList = cat === "Hoàn tiền"
-                    ? filteredTxs.filter((t) => t.type === "income" && t.refundForTxId)
-                    : filteredTxs.filter((t) => t.type === "income" && !t.refundForTxId && t.category === cat);
+                  const txList = filteredTxs.filter((t) => t.type === "income" && !t.refundForTxId && t.category === cat);
                 return <CategoryRow key={cat} label={cat} amount={amt} max={max} color={COLORS.expense} txList={txList} onEditTx={setDetailTx} />;
                 })}
               </div>
@@ -4174,7 +4304,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                 {accounts.map((a) => {
                 const d = byAccount[a.id] || { income: 0, expense: 0 };
                 const txList = groupSplitTxs(filteredTxs.filter((t) => (t.accountId === a.id || t.toAccountId === a.id) && !isNestedRefund(t, (o) => o.accountId === a.id)));
-                return <AccountReportCard key={a.id} account={a} data={d} balance={balances[a.id] || 0} txList={txList} onEditTx={setDetailTx} onEditGroup={startEditSplitGroup} refundMap={refundsByOriginalTxIdAll} />;
+                return <AccountReportCard key={a.id} account={a} data={d} balance={balances[a.id] || 0} txList={txList} onEditTx={setDetailTx} onEditGroup={(g) => openGroupEdit(g.id)} refundMap={refundsByOriginalTxIdAll} />;
               })}
             </div>
           )}
@@ -4192,8 +4322,8 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
             <div>
               <p className="sans text-xs mb-2" style={{ color: COLORS.textSecondary }}>Chi tiêu theo NCC (bấm để xem chi tiết)</p>
               {Object.entries(byVendor).sort((a, b) => b[1] - a[1]).map(([ven, amt]) => {
-                const max = Math.max(...Object.values(byVendor));
-                const txList = filteredTxs.filter((t) => t.type === "expense" && t.vendor === ven);
+                const max = Math.max(1, ...Object.values(byVendor));
+                const txList = expenseRowsOf((o) => o.vendor === ven);
                 return <CategoryRow key={ven} label={ven} amount={amt} max={max} color={COLORS.expense} txList={txList} onEditTx={setDetailTx} refundMap={refundsByOriginalTxIdAll} />;
               })}
               {Object.keys(byVendor).length === 0 && <p className="sans text-xs" style={{ color: COLORS.textMuted }}>Không có dữ liệu NCC trong khoảng ngày đã chọn.</p>}
@@ -5088,7 +5218,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
           <div onClick={() => setEntryOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 45, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
              <div onClick={(e) => e.stopPropagation()} className="rounded-t-2xl p-4 w-full space-y-3 hide-scrollbar" style={{ maxWidth: 480, background: COLORS.surface, border: "1px solid " + COLORS.border, maxHeight: "88vh", overflowY: "auto" }}>
               <div className="flex items-center justify-between">
-                <p className="sans text-sm" style={{ color: COLORS.textSecondary }}>{editingId ? "Sửa giao dịch" : "Thêm giao dịch"}</p>
+                <p className="sans text-sm" style={{ color: COLORS.textSecondary }}>{editingGroupId ? "Sửa giao dịch gộp" : editingId ? "Sửa giao dịch" : "Thêm giao dịch"}</p>
                 <button onClick={() => setEntryOpen(false)} style={{ color: COLORS.textMuted }}><X size={18} /></button>
               </div>
 
@@ -5106,10 +5236,31 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               </div>
 
               <div>
-                <label className="lbl">Ngày</label>
-                <div className="date-wrap">
-                  <input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} />
+                <label className="lbl" htmlFor="entry-date">Ngày bút toán</label>
+                <div className="flex gap-2">
+                  <div className="date-wrap">
+                    <input id="entry-date" type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} />
+                  </div>
+                  <PostingToggle open={form.postingOpen} label="Ngày hạch toán khác"
+                    onToggle={() => setForm((f) => (f.postingOpen ? { ...f, postingOpen: false, postingDate: "", costMonth: "" } : { ...f, postingOpen: true }))} />
                 </div>
+                {form.postingOpen && form.date && (() => {
+                  const orig = !isSplitEntry && entryType === "income" ? selectedRefundTx : null;
+                  const accIds = entryType === "transfer"
+                    ? (isSplitEntry ? [transferDir === "out" ? form.fromAccountId : form.toAccountId, ...splitLines.map((l) => l.otherAccountId)] : [form.fromAccountId, form.toAccountId])
+                    : [form.accountId];
+                  return (
+                    <>
+                      <PostingBox id="top" value={form} date={form.date} baseDate={form.date} baseLabel="ngày bút toán"
+                        onChange={(patch) => setForm((f) => ({ ...f, ...patch }))}
+                        onClear={() => setForm((f) => ({ ...f, postingOpen: false, postingDate: "", costMonth: "" }))}
+                        inheritCost={orig?.effCostMonth} inheritLabel={orig ? `Theo khoản chi gốc (${shortMonth(orig.effCostMonth)})` : "Theo ngày hạch toán"}
+                        showCost={entryType !== "transfer" || (isSplitEntry && splitLines.some((l) => (l.kind || "transfer") !== "transfer"))}
+                        card={accIds.map(accById).find((a) => a?.type === "credit")} />
+                      {isSplitEntry && <p className="sans mt-1" style={{ fontSize: 11, color: COLORS.textMuted }}>Áp dụng cho cả nhóm. Khoản nào khác thì bấm icon lịch ở khoản đó.</p>}
+                    </>
+                  );
+                })()}
               </div>
                             <div><label className="lbl">{isSplitEntry && entryType !== "transfer" ? (entryType === "income" ? "Tổng số tiền nhận" : "Tổng số tiền hóa đơn") : "Số tiền"}</label><AmountInput value={form.amount} onChange={(v) => setForm({ ...form, amount: v })} /></div>
 
@@ -5309,7 +5460,28 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                                 </div>
                               )}
                               <div className="mb-2">
-                                <AmountInput value={l.amount} onChange={(v) => setSplitLines((ls) => ls.map((x) => x.id === l.id ? { ...x, amount: v } : x))} placeholder="Số tiền" />
+                                <div className="flex gap-2">
+                                  <div className="flex-1" style={{ minWidth: 0 }}>
+                                    <AmountInput value={l.amount} onChange={(v) => setSplitLines((ls) => ls.map((x) => x.id === l.id ? { ...x, amount: v } : x))} placeholder="Số tiền" />
+                                  </div>
+                                  <PostingToggle open={l.postingOpen} label={`Ngày hạch toán riêng cho khoản ${i + 1}`}
+                                    onToggle={() => setSplitLines((ls) => ls.map((x) => x.id === l.id ? (x.postingOpen ? { ...x, postingOpen: false, postingDate: "", costMonth: "" } : { ...x, postingOpen: true }) : x))} />
+                                </div>
+                                {l.postingOpen && form.date && (() => {
+                                  const isTr = entryType === "transfer" && (l.kind || "transfer") === "transfer";
+                                  const orig = (entryType === "income" && l.refund) || (entryType === "transfer" && l.kind === "refund") ? txById[l.refundForTxId] : null;
+                                  const accIds = entryType === "transfer" ? [transferDir === "out" ? form.fromAccountId : form.toAccountId, isTr ? l.otherAccountId : null] : [form.accountId];
+                                  const inherit = form.costMonth || orig?.effCostMonth;
+                                  return (
+                                    <PostingBox id={l.id} value={l} date={form.date} baseDate={form.postingDate || form.date}
+                                      baseLabel={form.postingDate ? "ngày hạch toán của cả nhóm" : "ngày bút toán"}
+                                      onChange={(patch) => setSplitLines((ls) => ls.map((x) => x.id === l.id ? { ...x, ...patch } : x))}
+                                      onClear={() => setSplitLines((ls) => ls.map((x) => x.id === l.id ? { ...x, postingOpen: false, postingDate: "", costMonth: "" } : x))}
+                                      inheritCost={inherit}
+                                      inheritLabel={form.costMonth ? `Theo cả nhóm (${shortMonth(form.costMonth)})` : orig ? `Theo khoản chi gốc (${shortMonth(orig.effCostMonth)})` : "Theo ngày hạch toán"}
+                                      showCost={!isTr} card={accIds.map(accById).find((a) => a?.type === "credit")} />
+                                  );
+                                })()}
                               </div>
                               {!(entryType === "transfer" && (l.kind || "transfer") === "transfer") && (
                               <div className="mb-2">
@@ -5471,8 +5643,13 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
               )}
 
               <button onClick={saveTx} className="w-full py-3 rounded-md sans text-sm flex items-center justify-center gap-2" style={{ background: COLORS.cream, color: COLORS.bg, fontWeight: 600, border: "none" }}>
-                <Plus size={16} /> {editingId ? "Cập nhật giao dịch" : "Lưu giao dịch"}
+                <Plus size={16} /> {editingId || editingGroupId ? "Cập nhật giao dịch" : "Lưu giao dịch"}
               </button>
+              {editingGroupId && (
+                <button onClick={async () => { if (await removeGroup(editingGroupId)) { setEntryOpen(false); resetEntryForm(); } }} className="w-full py-2.5 rounded-md sans text-sm flex items-center justify-center gap-2" style={{ border: "1px solid " + COLORS.expense, color: COLORS.expense }}>
+                  <Trash2 size={14} /> Xóa cả nhóm
+                </button>
+              )}
               {editingId && (
                 <button onClick={() => { setEntryOpen(false); resetEntryForm(); }} className="w-full py-2 rounded-md sans text-xs" style={{ border: "1px solid " + COLORS.border, color: COLORS.textMuted }}>
                   Hủy sửa
@@ -5496,7 +5673,9 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                 </div>
                 <p className="mono text-2xl mb-4" style={{ color }}>{sign}{fmtVND(detailTx.amount)}</p>
                 <div className="space-y-2 sans text-sm">
-                  <div className="flex justify-between"><span style={{ color: COLORS.textMuted }}>Ngày</span><span>{fmtDate(detailTx.date)}</span></div>
+                  <div className="flex justify-between"><span style={{ color: COLORS.textMuted }}>Ngày bút toán</span><span>{fmtDate(detailTx.date)}</span></div>
+                  {postOf(detailTx) !== detailTx.date && <div className="flex justify-between"><span style={{ color: COLORS.textMuted }}>Ngày hạch toán</span><span>{fmtDate(postOf(detailTx))}</span></div>}
+                  {detailTx.type !== "transfer" && detailTx.effCostMonth && detailTx.effCostMonth !== detailTx.date.slice(0, 7) && <div className="flex justify-between"><span style={{ color: COLORS.textMuted }}>Tính chi phí vào</span><span>{monthLabel(detailTx.effCostMonth)}</span></div>}
                   <div className="flex justify-between"><span style={{ color: COLORS.textMuted }}>Loại</span><span>{detailTx.type === "income" ? "Thu" : detailTx.type === "expense" ? "Chi" : "Chuyển khoản"}</span></div>
                   {detailTx.type === "transfer" ? (
                     <div className="flex justify-between"><span style={{ color: COLORS.textMuted }}>Từ / Đến</span><span>{acc?.name} → {toAcc?.name}</span></div>
@@ -5523,13 +5702,7 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                   <button onClick={() => {
                     setDetailTx(null);
                     if (detailTx.splitGroupId) {
-                      const items = txs.filter((x) => x.splitGroupId === detailTx.splitGroupId);
-                      const acc = accById(detailTx.accountId);
-                      startEditSplitGroup(decorateGroup({
-                        id: detailTx.splitGroupId, type: detailTx.type, accountId: detailTx.accountId,
-                        accName: acc?.name, accType: acc?.type,
-                        vendor: detailTx.vendor, note: detailTx.note, items,
-                      }));
+                      openGroupEdit(detailTx.splitGroupId);
                     } else {
                       startEditTx(detailTx);
                     }
@@ -5537,9 +5710,14 @@ const periodExpense = periodTxs.filter((t) => t.type === "expense").reduce((s, t
                     <Pencil size={14} /> Sửa
                   </button>
                   <button onClick={() => { setDetailTx(null); removeTx(detailTx.id); }} className="flex-1 py-2.5 rounded-md sans text-sm flex items-center justify-center gap-2" style={{ border: "1px solid " + COLORS.expense, color: COLORS.expense }}>
-                    <Trash2 size={14} /> Xóa
+                    <Trash2 size={14} /> {detailTx.splitGroupId ? "Xóa khoản này" : "Xóa"}
                   </button>
                 </div>
+                {detailTx.splitGroupId && (
+                  <button onClick={async () => { if (await removeGroup(detailTx.splitGroupId)) setDetailTx(null); }} className="w-full py-2.5 rounded-md sans text-sm flex items-center justify-center gap-2" style={{ border: "1px solid " + COLORS.expense, color: COLORS.expense }}>
+                    <Trash2 size={14} /> Xóa cả nhóm
+                  </button>
+                )}
               </div>
             </div>
           );
